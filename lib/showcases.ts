@@ -1,4 +1,4 @@
-import { Code2, FileText, Palette, Receipt, Search, type LucideIcon } from "lucide-react"
+import { Code2, FileText, Mail, Palette, Receipt, Search, type LucideIcon } from "lucide-react"
 
 export interface ShowcaseMeta {
   key: string
@@ -60,5 +60,15 @@ export const SHOWCASES: ShowcaseMeta[] = [
       "Create and revise single-file web pages with editable source, a live preview, and downloadable HTML.",
     icon: Code2,
     accent: "bg-orange-500/10 text-orange-600 dark:text-orange-400",
+  },
+  {
+    key: "send-email",
+    href: "/send-email",
+    label: "Send Email",
+    title: "Send Email",
+    description:
+      "Draft and polish an email with the agent, review it in an editable composer, and send it via Resend.",
+    icon: Mail,
+    accent: "bg-rose-500/10 text-rose-600 dark:text-rose-400",
   },
 ]

@@ -1,5 +1,5 @@
 import { isStepCount, streamText } from "ai"
-import type { LanguageModel, ModelMessage, ProviderMetadata, ToolSet } from "ai"
+import type { LanguageModel, ModelMessage, ProviderMetadata, ToolChoice, ToolSet } from "ai"
 
 export interface AgentOptions {
   name: string
@@ -30,11 +30,15 @@ export class Agent {
     this.providerOptions = options.providerOptions
   }
 
-  stream(messages: ModelMessage[], opts: { signal?: AbortSignal } = {}) {
+  stream(
+    messages: ModelMessage[],
+    opts: { signal?: AbortSignal; toolChoice?: ToolChoice<ToolSet>; system?: string } = {},
+  ) {
     return streamText({
       model: this.model,
-      system: this.system,
+      system: opts.system ?? this.system,
       tools: this.tools,
+      ...(opts.toolChoice !== undefined ? { toolChoice: opts.toolChoice } : {}),
       stopWhen: isStepCount(this.maxSteps),
       providerOptions: this.providerOptions,
       abortSignal: opts.signal,

@@ -1,0 +1,1267 @@
+"use client"
+
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type KeyboardEvent,
+} from "react"
+import type { UIMessage } from "ai"
+import {
+  ArrowLeft,
+  Bot,
+  Check,
+  ChevronDown,
+  CircleDashed,
+  Clock,
+  Copy,
+  Loader2,
+  Mail,
+  MailCheck,
+  MailX,
+  Send,
+  Trash2,
+  XCircle,
+} from "lucide-react"
+import AgentPanel from "@/components/agent/AgentPanel"
+import { useAgentChat } from "@/components/agent/useAgentChat"
+import BackLink from "@/components/BackLink"
+import { Button } from "@/components/ui/button"
+import { ThemeToggle } from "@/components/ui/theme-toggle"
+import { Badge } from "@/components/ui/badge"
+import {
+  DEFAULT_FROM_DOMAIN,
+  DEFAULT_SENDER_IDENTITY,
+  emailDraftSchema,
+  fromAddressFor,
+  normalizeEmailNewlines,
+  sendEmailSchema,
+  senderIdentitySchema,
+  type EmailDraft,
+  type SenderIdentity,
+  type SentEmailRecord,
+} from "@/lib/email"
+
+const EXAMPLES = [
+  "Draft a polite follow-up email after today's product demo",
+  "Write a short invitation to a design review on Friday at 2pm",
+  "Write a thank-you note to a teammate after launch",
+]
+
+const INPUT_CLASS =
+  "border-input placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 dark:bg-input/30 w-full min-w-0 rounded-md border bg-transparent px-3 py-2 text-sm transition-colors outline-none focus-visible:ring-3 disabled:cursor-not-allowed disabled:opacity-50"
+
+const SENDER_STORAGE_KEY = "send-email-sender-settings-v2"
+const SENT_STORAGE_KEY = "send-email-sent-records"
+const DEFAULT_EMAIL_TO = process.env.NEXT_PUBLIC_DEFAULT_EMAIL_TO ?? "recipient@example.com"
+const PREVIEW_FROM_DOMAIN =
+  process.env.NEXT_PUBLIC_RESEND_FROM_DOMAIN?.trim() || DEFAULT_FROM_DOMAIN
+
+type SenderSettings = {
+  name: string
+  username: string
+  replyTo: string
+  noReply: boolean
+  configured: boolean
+}
+
+const DEFAULT_SENDER_SETTINGS: SenderSettings = {
+  name: DEFAULT_SENDER_IDENTITY.name,
+  username: DEFAULT_SENDER_IDENTITY.username,
+  replyTo: "",
+  noReply: true,
+  configured: false,
+}
+
+type DraftToolOutcome =
+  | { kind: "sent"; id: string; to: string; from: string; replyTo?: string }
+  | { kind: "cancelled" }
+  | { kind: "superseded" }
+
+function readJson<T>(key: string, fallback: T): T {
+  try {
+    const raw = window.localStorage.getItem(key)
+    if (!raw) return fallback
+    return JSON.parse(raw) as T
+  } catch {
+    return fallback
+  }
+}
+
+function writeJson(key: string, value: unknown) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    // Ignore unavailable local storage.
+  }
+}
+
+/* sender settings store */
+const senderListeners = new Set<() => void>()
+let senderSnapshot: SenderSettings = DEFAULT_SENDER_SETTINGS
+let senderHydrated = false
+
+function normalizeSenderSettings(value: unknown): SenderSettings {
+  const v = value && typeof value === "object" ? (value as Partial<SenderSettings>) : {}
+  return {
+    name: typeof v.name === "string" ? v.name : DEFAULT_SENDER_SETTINGS.name,
+    username: typeof v.username === "string" ? v.username : DEFAULT_SENDER_SETTINGS.username,
+    replyTo: typeof v.replyTo === "string" ? v.replyTo : "",
+    noReply: typeof v.noReply === "boolean" ? v.noReply : true,
+    configured: typeof v.configured === "boolean" ? v.configured : false,
+  }
+}
+function getServerSender() {
+  return DEFAULT_SENDER_SETTINGS
+}
+function getClientSender() {
+  if (!senderHydrated) {
+    senderHydrated = true
+    senderSnapshot = normalizeSenderSettings(readJson(SENDER_STORAGE_KEY, DEFAULT_SENDER_SETTINGS))
+  }
+  return senderSnapshot
+}
+function subscribeSender(listener: () => void) {
+  senderListeners.add(listener)
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== SENDER_STORAGE_KEY) return
+    senderSnapshot = normalizeSenderSettings(readJson(SENDER_STORAGE_KEY, DEFAULT_SENDER_SETTINGS))
+    for (const n of senderListeners) n()
+  }
+  window.addEventListener("storage", onStorage)
+  return () => {
+    senderListeners.delete(listener)
+    window.removeEventListener("storage", onStorage)
+  }
+}
+function storeSender(next: SenderSettings) {
+  senderSnapshot = next
+  writeJson(SENDER_STORAGE_KEY, next)
+  for (const l of senderListeners) l()
+}
+
+/* sent emails store */
+const sentListeners = new Set<() => void>()
+let sentSnapshot: SentEmailRecord[] = []
+let sentHydrated = false
+
+function normalizeSentRecords(value: unknown): SentEmailRecord[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((item): item is SentEmailRecord => {
+    if (!item || typeof item !== "object") return false
+    const r = item as Record<string, unknown>
+    return (
+      typeof r.id === "string" &&
+      typeof r.to === "string" &&
+      typeof r.subject === "string" &&
+      typeof r.body === "string" &&
+      typeof r.from === "string" &&
+      typeof r.sentAt === "string"
+    )
+  })
+}
+const EMPTY_SENT: SentEmailRecord[] = []
+function getServerSent() {
+  return EMPTY_SENT
+}
+function getClientSent() {
+  if (!sentHydrated) {
+    sentHydrated = true
+    sentSnapshot = normalizeSentRecords(readJson(SENT_STORAGE_KEY, []))
+  }
+  return sentSnapshot
+}
+function subscribeSent(listener: () => void) {
+  sentListeners.add(listener)
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== SENT_STORAGE_KEY) return
+    sentSnapshot = normalizeSentRecords(readJson(SENT_STORAGE_KEY, []))
+    for (const n of sentListeners) n()
+  }
+  window.addEventListener("storage", onStorage)
+  return () => {
+    sentListeners.delete(listener)
+    window.removeEventListener("storage", onStorage)
+  }
+}
+function storeSent(next: SentEmailRecord[]) {
+  sentSnapshot = next
+  writeJson(SENT_STORAGE_KEY, next)
+  for (const l of sentListeners) l()
+}
+
+type SendStatus = { kind: "idle" } | { kind: "sending" } | { kind: "error"; message: string }
+
+function formatSentDate(value: string) {
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ""
+  return d.toLocaleDateString(undefined, {
+    month: "short",
+    day: "numeric",
+  })
+}
+
+function formatSentDateFull(value: string) {
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return ""
+  return d.toLocaleString(undefined, {
+    weekday: "short",
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  })
+}
+
+function parseFromHeader(from: string): { name: string; address: string } {
+  const match = from.match(/^\s*"?([^"<]+?)"?\s*<([^>]+)>\s*$/)
+  if (!match) return { name: from, address: "" }
+  return { name: match[1].trim(), address: match[2].trim() }
+}
+
+function initialFor(value: string): string {
+  const cleaned = value.trim().replace(/^["'<]+/, "")
+  const ch = cleaned.charAt(0)
+  return ch ? ch.toUpperCase() : "E"
+}
+
+function emailSnippet(body: string): string {
+  return body.replace(/\s+/g, " ").trim()
+}
+
+function emailDraftFromPart(part: { input?: unknown }): EmailDraft | null {
+  const parsedInput = emailDraftSchema.safeParse(part.input)
+  if (!parsedInput.success) return null
+  return {
+    to: parsedInput.data.to,
+    subject: parsedInput.data.subject,
+    body: normalizeEmailNewlines(parsedInput.data.body),
+    replyTo: parsedInput.data.replyTo ?? "",
+  }
+}
+
+function parseDraftOutcome(output: unknown): DraftToolOutcome | null {
+  if (!output || typeof output !== "object" || !("status" in output)) return null
+  const record = output as Record<string, unknown>
+  if (record.status === "sent") {
+    return {
+      kind: "sent",
+      id: typeof record.id === "string" ? record.id : "unknown",
+      to: typeof record.to === "string" ? record.to : "",
+      from: typeof record.from === "string" ? record.from : "",
+      ...(typeof record.replyTo === "string" ? { replyTo: record.replyTo } : {}),
+    }
+  }
+  if (record.status === "cancelled") return { kind: "cancelled" }
+  if (record.status === "superseded") return { kind: "superseded" }
+  return null
+}
+
+function latestDraftToolCall(
+  messages: ReadonlyArray<UIMessage>,
+): { toolCallId: string; draft: EmailDraft } | null {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i]
+    if (msg.role !== "assistant") continue
+    for (let j = msg.parts.length - 1; j >= 0; j--) {
+      const part = msg.parts[j]
+      if (part.type !== "dynamic-tool" || part.toolName !== "draft_email") continue
+      if (part.state !== "input-available" && part.state !== "input-streaming") continue
+      const draft = emailDraftFromPart(part)
+      if (draft) return { toolCallId: part.toolCallId, draft }
+    }
+  }
+  return null
+}
+
+function resolveInitialTo(draftTo: string, defaultEmailTo: string) {
+  const trimmed = draftTo.trim()
+  const isPlaceholder = !trimmed || /@example\.(com|org|net)$/i.test(trimmed)
+  if (isPlaceholder && defaultEmailTo) {
+    return defaultEmailTo
+  }
+  return trimmed
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Compact chat pills (matching ReasoningRenderer / ToolCallRenderer)        */
+/* -------------------------------------------------------------------------- */
+
+function EmailStatusPill({
+  outcome,
+  draft,
+  onSentClick,
+}: {
+  outcome: DraftToolOutcome
+  draft: EmailDraft | null
+  onSentClick: (id: string) => void
+}) {
+  const isSent = outcome.kind === "sent"
+  const isCancelled = outcome.kind === "cancelled"
+
+  const icon = isSent ? (
+    <MailCheck className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+  ) : isCancelled ? (
+    <MailX className="size-3.5 text-amber-600 dark:text-amber-400" />
+  ) : (
+    <Mail className="text-muted-foreground size-3.5" />
+  )
+
+  const label = isSent ? "Email sent" : isCancelled ? "Email cancelled" : "Draft skipped"
+
+  const badge = isSent ? (
+    <span className="rounded-md border border-emerald-500/20 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
+      Sent
+    </span>
+  ) : isCancelled ? (
+    <span className="rounded-md border border-amber-500/20 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+      Cancelled
+    </span>
+  ) : (
+    <span className="bg-muted text-muted-foreground/80 rounded-md px-1.5 py-0.5 font-mono text-[10px]">
+      Superseded
+    </span>
+  )
+
+  const summaryHint = isSent ? outcome.to : draft?.subject || ""
+
+  return (
+    <details className="group border-border/70 bg-muted/25 overflow-hidden rounded-lg border text-xs shadow-2xs transition-all duration-200">
+      <summary className="hover:bg-muted/40 text-muted-foreground flex cursor-pointer list-none items-center justify-between gap-2 px-3 py-2 transition-colors select-none [&::-webkit-details-marker]:hidden">
+        <div className="flex min-w-0 items-center gap-2 font-medium">
+          <span className="shrink-0">{icon}</span>
+          <span className="text-foreground/90 shrink-0">{label}</span>
+          {badge}
+          {summaryHint && (
+            <span className="text-muted-foreground hidden min-w-0 truncate font-normal sm:inline">
+              {summaryHint}
+            </span>
+          )}
+        </div>
+        <ChevronDown className="text-muted-foreground/60 size-3.5 shrink-0 transition-transform duration-200 group-open:rotate-180" />
+      </summary>
+
+      <div className="border-border/50 bg-background/50 space-y-2 border-t p-3 text-xs">
+        {isSent ? (
+          <>
+            <dl className="grid gap-1.5 text-[11.5px]">
+              <div className="flex gap-2">
+                <dt className="text-muted-foreground w-14 shrink-0">To</dt>
+                <dd className="text-foreground/90 min-w-0 break-all">{outcome.to}</dd>
+              </div>
+              <div className="flex gap-2">
+                <dt className="text-muted-foreground w-14 shrink-0">From</dt>
+                <dd className="text-foreground/90 min-w-0 break-all">{outcome.from}</dd>
+              </div>
+              {draft?.subject && (
+                <div className="flex gap-2">
+                  <dt className="text-muted-foreground w-14 shrink-0">Subject</dt>
+                  <dd className="text-foreground/90 min-w-0 font-medium">{draft.subject}</dd>
+                </div>
+              )}
+              <div className="flex gap-2">
+                <dt className="text-muted-foreground w-14 shrink-0">ID</dt>
+                <dd className="text-muted-foreground min-w-0 font-mono text-[11px] break-all">
+                  {outcome.id}
+                </dd>
+              </div>
+            </dl>
+            <button
+              type="button"
+              onClick={() => onSentClick(outcome.id)}
+              className="focus-visible:ring-ring inline-flex cursor-pointer items-center gap-1.5 rounded font-medium text-emerald-600 underline-offset-2 hover:underline focus-visible:ring-2 focus-visible:outline-none dark:text-emerald-400"
+            >
+              <MailCheck className="size-3.5" />
+              View in Sent
+            </button>
+          </>
+        ) : draft ? (
+          <dl className="grid gap-1.5 text-[11.5px]">
+            <div className="flex gap-2">
+              <dt className="text-muted-foreground w-14 shrink-0">To</dt>
+              <dd className="text-foreground/80 min-w-0 break-all">{draft.to}</dd>
+            </div>
+            <div className="flex gap-2">
+              <dt className="text-muted-foreground w-14 shrink-0">Subject</dt>
+              <dd className="text-foreground/80 min-w-0">{draft.subject}</dd>
+            </div>
+            <p className="text-muted-foreground line-clamp-3 pt-1 leading-relaxed">
+              {emailSnippet(draft.body)}
+            </p>
+          </dl>
+        ) : (
+          <p className="text-muted-foreground">
+            {isCancelled
+              ? "Sending was cancelled. Nothing was sent."
+              : "This draft was replaced by a newer message."}
+          </p>
+        )}
+      </div>
+    </details>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Human-in-the-loop approval card (shown only while awaiting user action)   */
+/* -------------------------------------------------------------------------- */
+
+type SendApprovalCardProps = {
+  toolCallId: string
+  draft: EmailDraft
+  status: SendStatus
+  defaultSender: SenderSettings
+  defaultEmailTo: string
+  onDraftChange: (toolCallId: string, draft: EmailDraft) => void
+  onCancel: (toolCallId: string) => void
+  onSend: (toolCallId: string, draft: EmailDraft, sender: SenderSettings) => void | Promise<void>
+}
+
+function SendApprovalCard({
+  toolCallId,
+  draft,
+  status,
+  defaultSender,
+  defaultEmailTo,
+  onDraftChange,
+  onCancel,
+  onSend,
+}: SendApprovalCardProps) {
+  const [local, setLocal] = useState<SenderSettings>(() => ({
+    ...defaultSender,
+    noReply: draft.replyTo ? false : defaultSender.noReply,
+  }))
+  const [edited, setEdited] = useState<EmailDraft>(() => ({
+    ...draft,
+    to: resolveInitialTo(draft.to, defaultEmailTo),
+    replyTo: draft.replyTo || defaultSender.replyTo,
+  }))
+  const localRef = useRef(local)
+  useEffect(() => {
+    localRef.current = local
+  }, [local])
+
+  const isSending = status.kind === "sending"
+
+  const identity = { name: local.name, username: local.username }
+  const parsedIdentity = senderIdentitySchema.safeParse(identity)
+  const previewFrom = parsedIdentity.success
+    ? fromAddressFor(parsedIdentity.data, PREVIEW_FROM_DOMAIN)
+    : `"${DEFAULT_SENDER_IDENTITY.name}" <${DEFAULT_SENDER_IDENTITY.username}.agent@${PREVIEW_FROM_DOMAIN}>`
+
+  function updateLocal(patch: Partial<SenderSettings>) {
+    setLocal((s) => {
+      const next = { ...s, ...patch }
+      localRef.current = next
+      return next
+    })
+  }
+
+  function updateEdited(patch: Partial<EmailDraft>) {
+    const next = { ...edited, ...patch }
+    setEdited(next)
+    onDraftChange(toolCallId, next)
+  }
+
+  function persistLocal() {
+    storeSender(localRef.current)
+  }
+
+  return (
+    <div className="border-border bg-background overflow-hidden rounded-lg border shadow-sm">
+      <div className="border-border/60 bg-muted/30 flex items-center justify-between gap-2 border-b px-3 py-2">
+        <div className="flex shrink-0 items-center gap-2">
+          <Clock className="size-3.5 text-amber-500" />
+          <p className="text-xs font-medium">Waiting for your action</p>
+          <span className="rounded-md border border-amber-500/20 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+            Review
+          </span>
+        </div>
+        <span
+          className="text-muted-foreground min-w-0 truncate font-mono text-[11px]"
+          title={previewFrom}
+        >
+          {previewFrom}
+        </span>
+      </div>
+
+      <div className="space-y-3 p-3">
+        <fieldset disabled={isSending} className="space-y-3 disabled:opacity-80">
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="grid gap-1">
+              <span className="text-muted-foreground text-[11px] font-medium">Your name</span>
+              <input
+                value={local.name}
+                onChange={(e) => updateLocal({ name: e.target.value })}
+                onBlur={() => persistLocal()}
+                placeholder="No Reply"
+                className={INPUT_CLASS}
+                autoComplete="name"
+              />
+            </label>
+            <label className="grid gap-1">
+              <span className="text-muted-foreground text-[11px] font-medium">Username</span>
+              <input
+                value={local.username}
+                onChange={(e) => updateLocal({ username: e.target.value })}
+                onBlur={() => persistLocal()}
+                placeholder="noreply"
+                className={INPUT_CLASS}
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+          </div>
+
+          <div className="grid gap-2 sm:grid-cols-2">
+            <label className="grid gap-1">
+              <span className="text-muted-foreground text-[11px] font-medium">To</span>
+              <input
+                type="email"
+                inputMode="email"
+                value={edited.to}
+                onChange={(e) => updateEdited({ to: e.target.value })}
+                placeholder="recipient@example.com"
+                className={INPUT_CLASS}
+                autoComplete="off"
+              />
+            </label>
+            <label className="grid gap-1">
+              <span className="text-muted-foreground text-[11px] font-medium">Reply-to</span>
+              <input
+                type="email"
+                inputMode="email"
+                value={local.noReply ? "" : edited.replyTo}
+                disabled={local.noReply}
+                onChange={(e) => {
+                  const value = e.target.value
+                  updateEdited({ replyTo: value })
+                  updateLocal({ replyTo: value })
+                }}
+                onBlur={() => persistLocal()}
+                placeholder={local.noReply ? "No reply (disabled)" : "you@your-domain.com"}
+                className={INPUT_CLASS}
+                autoComplete="off"
+              />
+            </label>
+          </div>
+
+          <label className="flex w-fit cursor-pointer items-center gap-2 text-xs">
+            <input
+              type="checkbox"
+              checked={local.noReply}
+              onChange={(e) => {
+                const next = { ...local, noReply: e.target.checked }
+                localRef.current = next
+                setLocal(next)
+                storeSender(next)
+              }}
+              className="accent-foreground focus-visible:ring-ring/50 size-3.5 rounded-sm outline-none focus-visible:ring-3 disabled:cursor-not-allowed"
+            />
+            <span className="text-muted-foreground">No reply-to</span>
+          </label>
+
+          <label className="grid gap-1">
+            <span className="text-muted-foreground text-[11px] font-medium">Subject</span>
+            <input
+              value={edited.subject}
+              onChange={(e) => updateEdited({ subject: e.target.value })}
+              placeholder="Email subject"
+              className={INPUT_CLASS}
+            />
+          </label>
+
+          <label className="grid gap-1">
+            <span className="text-muted-foreground text-[11px] font-medium">Message</span>
+            <textarea
+              value={edited.body}
+              onChange={(e) => updateEdited({ body: e.target.value })}
+              placeholder="Email body..."
+              rows={7}
+              className={`${INPUT_CLASS} min-h-32 resize-y leading-relaxed`}
+            />
+          </label>
+        </fieldset>
+
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={isSending}
+            onClick={() => onCancel(toolCallId)}
+          >
+            Cancel
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            disabled={isSending}
+            onClick={() => onSend(toolCallId, edited, local)}
+          >
+            {isSending ? (
+              <Loader2 className="size-3.5 animate-spin" />
+            ) : (
+              <Send className="size-3.5" />
+            )}
+            {isSending ? "Sending..." : "Send email"}
+          </Button>
+        </div>
+
+        {status.kind === "error" && (
+          <div aria-live="polite" className="text-xs">
+            <span className="inline-flex items-start gap-1.5 text-red-600 dark:text-red-400">
+              <XCircle className="mt-0.5 size-3.5 shrink-0" />
+              <span>{status.message}</span>
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Sent Email reader view                                                    */
+/* -------------------------------------------------------------------------- */
+
+function SentEmailReader({
+  email,
+  onBack,
+  onDelete,
+}: {
+  email: SentEmailRecord
+  onBack?: () => void
+  onDelete: (id: string) => void
+}) {
+  const [copiedId, setCopiedId] = useState<string | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
+  const sender = parseFromHeader(email.from)
+  const copied = copiedId === email.id
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
+  function handleCopyId() {
+    void navigator.clipboard?.writeText(email.id).then(() => {
+      setCopiedId(email.id)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => setCopiedId(null), 2000)
+    })
+  }
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+      {onBack && (
+        <div className="border-border/70 shrink-0 border-b px-4 py-2 xl:hidden">
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            onClick={onBack}
+            className="-ml-2 gap-1.5"
+          >
+            <ArrowLeft className="size-4" />
+            All sent
+          </Button>
+        </div>
+      )}
+
+      <div className="border-border/70 flex shrink-0 flex-col justify-center gap-3 border-b px-5 py-4 sm:px-6 xl:h-[144px] xl:py-0">
+        <div className="flex items-center justify-between gap-3">
+          <h3
+            title={email.subject || "(no subject)"}
+            className="text-foreground min-w-0 flex-1 text-lg leading-snug font-semibold tracking-tight sm:text-xl xl:truncate"
+          >
+            {email.subject || "(no subject)"}
+          </h3>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={() => onDelete(email.id)}
+            aria-label="Delete sent email"
+            title="Delete"
+            className="text-muted-foreground hover:text-destructive shrink-0"
+          >
+            <Trash2 className="size-4" />
+          </Button>
+        </div>
+
+        <div className="flex items-start gap-3">
+          <div
+            aria-hidden="true"
+            className="flex size-9 shrink-0 items-center justify-center rounded-full bg-rose-500/10 text-sm font-semibold text-rose-600 dark:text-rose-400"
+          >
+            {initialFor(sender.name || email.from)}
+          </div>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
+              <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+                <span className="text-foreground text-sm font-medium">{sender.name}</span>
+                {sender.address && (
+                  <span className="text-muted-foreground truncate text-xs">
+                    &lt;{sender.address}&gt;
+                  </span>
+                )}
+              </div>
+              <span className="text-muted-foreground text-xs tabular-nums">
+                {formatSentDateFull(email.sentAt)}
+              </span>
+            </div>
+
+            <dl className="grid gap-1 text-xs">
+              <div className="flex gap-2">
+                <dt className="text-muted-foreground w-12 shrink-0">To</dt>
+                <dd className="text-foreground/90 min-w-0 truncate">{email.to}</dd>
+              </div>
+              {email.replyTo && (
+                <div className="flex gap-2">
+                  <dt className="text-muted-foreground w-12 shrink-0">Reply-to</dt>
+                  <dd className="text-foreground/90 min-w-0 truncate">{email.replyTo}</dd>
+                </div>
+              )}
+            </dl>
+          </div>
+        </div>
+      </div>
+
+      <div className="min-h-0 flex-1 overflow-y-auto px-5 py-5 sm:px-6">
+        <div className="text-foreground/90 text-sm leading-7 whitespace-pre-wrap">{email.body}</div>
+      </div>
+
+      <div className="border-border/70 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t px-5 py-2.5 sm:px-6">
+        <div className="flex min-w-0 items-center gap-2 text-[11px]">
+          <span className="text-muted-foreground shrink-0 font-medium tracking-wide uppercase">
+            ID
+          </span>
+          <code className="text-muted-foreground truncate font-mono">{email.id}</code>
+        </div>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={handleCopyId}
+          aria-label={copied ? "Copied ID" : "Copy ID"}
+          className="text-muted-foreground hover:text-foreground h-7 gap-1.5 px-2 text-xs"
+        >
+          {copied ? (
+            <>
+              <Check className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+              Copied
+            </>
+          ) : (
+            <>
+              <Copy className="size-3.5" />
+              Copy ID
+            </>
+          )}
+        </Button>
+      </div>
+    </div>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
+/*  Page                                                                      */
+/* -------------------------------------------------------------------------- */
+
+export default function SendEmailPage() {
+  const [tab, setTab] = useState<"sent" | "agent">("agent")
+  const [selectedSentId, setSelectedSentId] = useState<string | null>(null)
+  const [showCompactDetail, setShowCompactDetail] = useState(false)
+  const [confirmClearSent, setConfirmClearSent] = useState(false)
+  const [sendStatusByToolCall, setSendStatusByToolCall] = useState<Record<string, SendStatus>>({})
+  const sender = useSyncExternalStore(subscribeSender, getClientSender, getServerSender)
+  const sentEmails = useSyncExternalStore(subscribeSent, getClientSent, getServerSent)
+
+  const senderRef = useRef(sender)
+  const messagesRef = useRef<UIMessage[]>([])
+  const editedDraftsRef = useRef<Record<string, EmailDraft>>({})
+  const chatEpochRef = useRef(0)
+
+  useEffect(() => {
+    senderRef.current = sender
+  }, [sender])
+
+  const getCurrentDraft = useCallback(() => {
+    const s = senderRef.current
+    const parsed = senderIdentitySchema.safeParse({ name: s.name, username: s.username })
+    const latest = latestDraftToolCall(messagesRef.current)
+    const activeDraft = latest ? (editedDraftsRef.current[latest.toolCallId] ?? latest.draft) : null
+    return JSON.stringify({
+      ...(activeDraft ? { draft: activeDraft } : {}),
+      sender: {
+        name: s.name,
+        username: s.username,
+        replyTo: s.noReply ? "(no reply)" : s.replyTo || "(default)",
+        configured: s.configured,
+        ...(parsed.success
+          ? { fromPreview: fromAddressFor(parsed.data, PREVIEW_FROM_DOMAIN) }
+          : {}),
+      },
+    })
+  }, [])
+
+  const chat = useAgentChat("send-email", undefined, getCurrentDraft)
+  useEffect(() => {
+    messagesRef.current = chat.messages
+  }, [chat.messages])
+
+  const activeSent = sentEmails.find((e) => e.id === selectedSentId) ?? sentEmails[0] ?? null
+
+  const handleDraftChange = useCallback((toolCallId: string, draft: EmailDraft) => {
+    editedDraftsRef.current[toolCallId] = draft
+  }, [])
+
+  const handleSentClick = useCallback((id: string) => {
+    setSelectedSentId(id)
+    setShowCompactDetail(true)
+    setTab("sent")
+  }, [])
+
+  const handleCancel = useCallback(
+    (toolCallId: string) => {
+      setSendStatusByToolCall((m) => {
+        const next = { ...m }
+        delete next[toolCallId]
+        return next
+      })
+      void Promise.resolve(
+        chat.addToolOutput({
+          tool: "draft_email",
+          toolCallId,
+          output: { status: "cancelled" },
+        }),
+      ).catch(() => {
+        // Ignore if chat was cleared before output was recorded.
+      })
+    },
+    [chat],
+  )
+
+  function handleNewChat() {
+    chatEpochRef.current += 1
+    chat.stopAndClear()
+    setSendStatusByToolCall({})
+    editedDraftsRef.current = {}
+    messagesRef.current = []
+    setTab("agent")
+  }
+
+  async function handleSend(toolCallId: string, draft: EmailDraft, cardSender: SenderSettings) {
+    const identity: SenderIdentity = { name: cardSender.name, username: cardSender.username }
+    const parsedSender = senderIdentitySchema.safeParse(identity)
+    if (!parsedSender.success) {
+      setSendStatusByToolCall((m) => ({
+        ...m,
+        [toolCallId]: {
+          kind: "error",
+          message: parsedSender.error.issues.map((i) => i.message).join("; "),
+        },
+      }))
+      return
+    }
+
+    const payload = {
+      to: draft.to,
+      subject: draft.subject,
+      body: draft.body,
+      replyTo: cardSender.noReply ? "__none__" : draft.replyTo.trim(),
+      sender: parsedSender.data,
+    }
+
+    const parsed = sendEmailSchema.safeParse(payload)
+    if (!parsed.success) {
+      setSendStatusByToolCall((m) => ({
+        ...m,
+        [toolCallId]: {
+          kind: "error",
+          message: parsed.error.issues.map((i) => i.message).join("; "),
+        },
+      }))
+      return
+    }
+
+    const epoch = chatEpochRef.current
+    setSendStatusByToolCall((m) => ({ ...m, [toolCallId]: { kind: "sending" } }))
+    try {
+      const response = await fetch("/api/send-email", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(parsed.data),
+      })
+      const data = (await response.json().catch(() => ({}))) as {
+        id?: unknown
+        from?: unknown
+        replyTo?: unknown
+        error?: unknown
+      }
+      if (!response.ok) {
+        throw new Error(
+          typeof data.error === "string" ? data.error : "Failed to send email. Please try again.",
+        )
+      }
+
+      storeSender({ ...cardSender, configured: true })
+
+      const id = typeof data.id === "string" ? data.id : "unknown"
+      const from =
+        typeof data.from === "string"
+          ? data.from
+          : fromAddressFor(parsedSender.data, PREVIEW_FROM_DOMAIN)
+      const replyTo = typeof data.replyTo === "string" ? data.replyTo : undefined
+      const record: SentEmailRecord = {
+        id,
+        to: parsed.data.to,
+        subject: parsed.data.subject,
+        body: parsed.data.body,
+        from,
+        ...(replyTo ? { replyTo } : {}),
+        sentAt: new Date().toISOString(),
+      }
+      storeSent([record, ...getClientSent()].slice(0, 50))
+      setSelectedSentId(id)
+      setShowCompactDetail(true)
+
+      if (chatEpochRef.current !== epoch) return
+
+      setSendStatusByToolCall((m) => {
+        const next = { ...m }
+        delete next[toolCallId]
+        return next
+      })
+      try {
+        await chat.addToolOutput({
+          tool: "draft_email",
+          toolCallId,
+          output: {
+            status: "sent",
+            id,
+            to: parsed.data.to,
+            from,
+            ...(replyTo ? { replyTo } : {}),
+          },
+        })
+      } catch {
+        // Ignore if chat state changed after the email was already sent.
+      }
+    } catch (error) {
+      if (chatEpochRef.current !== epoch) return
+      setSendStatusByToolCall((m) => ({
+        ...m,
+        [toolCallId]: {
+          kind: "error",
+          message:
+            error instanceof Error ? error.message : "Failed to send email. Please try again.",
+        },
+      }))
+    }
+  }
+
+  const handleDeleteSent = useCallback((id: string) => {
+    const next = getClientSent().filter((item) => item.id !== id)
+    storeSent(next)
+    setSelectedSentId((current) => (current === id ? null : current))
+    setShowCompactDetail(false)
+    if (next.length === 0) setConfirmClearSent(false)
+  }, [])
+
+  const handleClearSent = useCallback(() => {
+    storeSent([])
+    setSelectedSentId(null)
+    setShowCompactDetail(false)
+    setConfirmClearSent(false)
+  }, [])
+
+  const sentPanel = (
+    <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden p-4">
+      <div className="mb-3 flex min-h-7 items-center gap-2">
+        <h2 className="text-muted-foreground flex flex-1 items-center gap-2 text-sm font-medium">
+          <Mail className="size-4" />
+          Sent emails
+        </h2>
+        <Badge variant="secondary" className="tabular-nums">
+          {sentEmails.length}
+        </Badge>
+        {sentEmails.length > 0 &&
+          (confirmClearSent ? (
+            <div className="flex items-center gap-1.5">
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setConfirmClearSent(false)}
+                className="h-7 px-2 text-xs"
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="destructive"
+                size="sm"
+                onClick={handleClearSent}
+                className="h-7 px-2 text-xs"
+              >
+                Clear all
+              </Button>
+            </div>
+          ) : (
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              onClick={() => setConfirmClearSent(true)}
+              aria-label="Clear all sent emails"
+              className="text-muted-foreground hover:text-destructive h-7 gap-1.5 px-2 text-xs"
+            >
+              <Trash2 className="size-3.5" />
+              Clear
+            </Button>
+          ))}
+      </div>
+
+      <div className="border-border flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-lg border">
+        {sentEmails.length === 0 ? (
+          <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+            <div className="flex size-12 items-center justify-center rounded-full bg-rose-500/10 text-rose-600 dark:text-rose-400">
+              <Mail className="size-6" />
+            </div>
+            <div className="space-y-1">
+              <p className="text-foreground text-sm font-semibold">No sent emails yet</p>
+              <p className="text-muted-foreground max-w-[260px] text-xs leading-relaxed">
+                Ask the agent to draft an email. Once you review and click Send, it will show up
+                here with its ID.
+              </p>
+            </div>
+            <div className="text-muted-foreground mt-1 flex items-center gap-1.5 text-[11px]">
+              <span className="bg-muted rounded-md px-2 py-0.5 font-medium">Draft</span>
+              <span>&rarr;</span>
+              <span className="bg-muted rounded-md px-2 py-0.5 font-medium">Review</span>
+              <span>&rarr;</span>
+              <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 font-medium text-emerald-600 dark:text-emerald-400">
+                Sent
+              </span>
+            </div>
+          </div>
+        ) : (
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            {/* List rail: always shown on xl+, or on smaller viewports when not viewing detail */}
+            <div
+              className={`min-h-0 flex-col overflow-y-auto pb-6 xl:flex xl:w-[256px] xl:shrink-0 xl:border-r ${
+                showCompactDetail ? "hidden" : "flex w-full"
+              }`}
+            >
+              {sentEmails.map((item) => {
+                const active = activeSent?.id === item.id
+                return (
+                  <button
+                    key={`${item.id}-${item.sentAt}`}
+                    type="button"
+                    aria-current={active ? "true" : undefined}
+                    onClick={() => {
+                      setSelectedSentId(item.id)
+                      setShowCompactDetail(true)
+                      setTab("sent")
+                    }}
+                    className={`hover:bg-muted/40 focus-visible:ring-ring flex h-[72px] w-full shrink-0 cursor-pointer flex-col justify-center gap-0.5 border-b px-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:outline-none focus-visible:ring-inset ${
+                      active ? "bg-muted/60" : ""
+                    }`}
+                  >
+                    <div className="flex w-full items-baseline gap-2">
+                      <p className="text-foreground min-w-0 flex-1 truncate text-sm font-medium">
+                        To: {item.to}
+                      </p>
+                      <span className="text-muted-foreground shrink-0 text-[10.5px] tabular-nums">
+                        {formatSentDate(item.sentAt)}
+                      </span>
+                    </div>
+                    <p className="text-muted-foreground truncate text-xs">
+                      {item.subject || "(no subject)"}
+                    </p>
+                  </button>
+                )
+              })}
+            </div>
+
+            {/* Email reader */}
+            <div
+              className={`min-h-0 min-w-0 flex-1 flex-col overflow-hidden xl:flex ${
+                showCompactDetail ? "flex" : "hidden"
+              }`}
+            >
+              {activeSent ? (
+                <SentEmailReader
+                  email={activeSent}
+                  onBack={() => setShowCompactDetail(false)}
+                  onDelete={handleDeleteSent}
+                />
+              ) : null}
+            </div>
+          </div>
+        )}
+      </div>
+    </section>
+  )
+
+  const agentPanel = (
+    <AgentPanel
+      messages={chat.messages}
+      status={chat.status}
+      error={chat.error}
+      sendMessage={chat.sendMessage}
+      stop={chat.stop}
+      regenerate={chat.regenerate}
+      onNewChat={handleNewChat}
+      hideFooterWhileToolOutputPending
+      renderToolCallOverride={(part, { isResponseActive, isLastMessage }) => {
+        if (part.toolName !== "draft_email") return undefined
+
+        if (
+          (part.state === "input-streaming" || part.state === "input-available") &&
+          isResponseActive
+        ) {
+          return (
+            <div className="border-border/70 bg-muted/25 flex items-center gap-2 rounded-lg border px-3 py-2 text-xs shadow-2xs">
+              <CircleDashed className="size-3.5 animate-spin text-amber-500" />
+              <span className="text-foreground font-medium">Drafting email...</span>
+              <span className="bg-muted text-muted-foreground/80 rounded-md px-1.5 py-0.5 font-mono text-[10px]">
+                Live
+              </span>
+            </div>
+          )
+        }
+
+        if (part.state === "output-available") {
+          const outcome = parseDraftOutcome(part.output)
+          if (!outcome) return undefined
+          return (
+            <EmailStatusPill
+              outcome={outcome}
+              draft={emailDraftFromPart(part)}
+              onSentClick={handleSentClick}
+            />
+          )
+        }
+
+        if (part.state === "input-available" || part.state === "input-streaming") {
+          const draft = emailDraftFromPart(part)
+          if (!draft) return undefined
+          if (!isLastMessage) {
+            return (
+              <EmailStatusPill
+                outcome={{ kind: "superseded" }}
+                draft={draft}
+                onSentClick={handleSentClick}
+              />
+            )
+          }
+          return (
+            <SendApprovalCard
+              toolCallId={part.toolCallId}
+              draft={draft}
+              status={sendStatusByToolCall[part.toolCallId] ?? { kind: "idle" }}
+              defaultSender={sender}
+              defaultEmailTo={DEFAULT_EMAIL_TO}
+              onDraftChange={handleDraftChange}
+              onCancel={handleCancel}
+              onSend={handleSend}
+            />
+          )
+        }
+
+        return undefined
+      }}
+      placeholder="Describe the email you want to draft..."
+      emptyTitle="Draft an email"
+      emptyHint="I'll draft the email and pause for your review. Send or cancel, and I'll continue from there."
+      suggestions={EXAMPLES}
+    />
+  )
+
+  return (
+    <div className="flex h-screen flex-col">
+      <header className="flex shrink-0 flex-col border-b px-4 py-3 lg:flex-row lg:items-center lg:gap-3 lg:px-6">
+        <div className="flex items-center gap-2 text-base font-semibold tracking-tight lg:text-lg">
+          <BackLink />
+          <Mail className="size-4 shrink-0 lg:size-5" />
+          <span>Send Email</span>
+          <div className="ml-auto lg:hidden">
+            <ThemeToggle />
+          </div>
+        </div>
+        <div className="flex items-center gap-3 lg:flex-1">
+          <div className="hidden lg:ml-auto lg:block">
+            <ThemeToggle />
+          </div>
+        </div>
+      </header>
+
+      <div className="flex min-h-0 flex-1 flex-col lg:hidden">
+        <div role="tablist" aria-label="Send email panels" className="flex shrink-0 border-b">
+          {(
+            [
+              ["sent", "Sent", Mail],
+              ["agent", "Agent", Bot],
+            ] as const
+          ).map(([id, label, Icon]) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              id={`send-email-tab-${id}`}
+              aria-selected={tab === id}
+              aria-controls={`send-email-panel-${id}`}
+              tabIndex={tab === id ? 0 : -1}
+              onClick={() => setTab(id)}
+              onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
+                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+                event.preventDefault()
+                setTab(id === "sent" ? "agent" : "sent")
+              }}
+              className={`focus-visible:ring-ring flex flex-1 cursor-pointer items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors focus-visible:z-10 focus-visible:ring-2 focus-visible:outline-none ${
+                tab === id
+                  ? "bg-muted text-foreground"
+                  : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+              }`}
+            >
+              <Icon className="size-4" />
+              {label}
+              {id === "sent" && sentEmails.length > 0 && (
+                <Badge variant="secondary" className="px-1.5 py-0 text-[10px] tabular-nums">
+                  {sentEmails.length}
+                </Badge>
+              )}
+            </button>
+          ))}
+        </div>
+        <div
+          role="tabpanel"
+          id={`send-email-panel-${tab}`}
+          aria-labelledby={`send-email-tab-${tab}`}
+          className={
+            tab === "sent"
+              ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+              : "min-h-0 flex-1 overflow-hidden p-3 sm:p-4"
+          }
+        >
+          {tab === "sent" ? sentPanel : agentPanel}
+        </div>
+      </div>
+
+      <main className="hidden min-h-0 flex-1 gap-0 overflow-hidden lg:flex">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-r">
+          {sentPanel}
+        </div>
+        <section className="flex min-h-0 w-[460px] shrink-0 flex-col overflow-hidden p-4 xl:w-[500px]">
+          {agentPanel}
+        </section>
+      </main>
+    </div>
+  )
+}

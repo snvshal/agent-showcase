@@ -9,6 +9,7 @@ import {
   ChevronDown,
   CircleDashed,
   FileText,
+  Mail,
   Palette,
   Receipt,
   Search,
@@ -43,6 +44,8 @@ function getToolIcon(toolName: string): ReactNode {
       return <FileText className="size-3.5" />
     case "generate_webpage":
       return <Code2 className="size-3.5" />
+    case "draft_email":
+      return <Mail className="size-3.5" />
     default:
       return <Wrench className="size-3.5" />
   }

@@ -13,6 +13,7 @@ The home page (`/`) is a hub that lists every showcase as a card. Each agent has
 - **`/design`** — Design Generator Agent
 - **`/search`** — Web Search Agent
 - **`/webpage`** — Webpage Builder Agent
+- **`/send-email`** — Send Email Agent
 
 ### Financial Transactions Agent
 
@@ -59,6 +60,15 @@ Create and revise single-file web pages from a prompt. The current editor source
 - **UI**: Dedicated `/webpage` workspace with a syntax-highlighted source editor, a Preview/Code toggle, manual Save button, AI-generated version notes based on HTML diffs, local history for the latest 10 snapshots with code comparison, click-to-rename filename, and a download action
 - **Features**: Streaming responses, visible tool calls, external links that open safely in a new tab, internal hash links that work in the preview, and a generated-page policy that rejects scripts, inline event handlers, and embedded frames
 
+### Send Email Agent
+
+Describe an email and the agent drafts it; a human-in-the-loop approval card appears in chat before anything is sent.
+
+- **Tool**: Single `draft_email` tool taking `to`, `subject`, `body` (plain text), and an optional `replyTo`
+- **Delivery**: The approval card's **Send email** action posts to `/api/send-email`, which sends with the official [`resend`](https://resend.com) package using `RESEND_API_KEY`. The server builds `from` as `"<Name>" <username.agent@<RESEND_FROM_DOMAIN>>`; `replyTo` uses the card value, falls back to `RESEND_REPLY_TO`, or can be disabled with the no-reply option
+- **UI**: Two-panel `/send-email` workspace: left shows sent emails (selectable, with Resend ID/details); right is the agent chat. When a draft is ready, chat shows an approval card prefilled with saved sender settings (default `No Reply` / `noreply.agent@mail.snvshal.in`) with Send/Cancel actions
+- **Features**: Streaming responses, visible tool calls, scoped drafting persona that never sends email itself, sender settings saved locally and reused next time
+
 ## Tech Stack
 
 | Tool                                           | Purpose                   |
@@ -83,13 +93,20 @@ Open [http://localhost:3000](http://localhost:3000).
 
 Copy `.env.example` to `.env.local` and add your API keys:
 
-| Variable             | Purpose                                     |
-| -------------------- | ------------------------------------------- |
-| `GROQ_API_KEY`       | Groq API key (fallback model provider)      |
-| `OPENROUTER_API_KEY` | OpenRouter API key (primary model provider) |
-| `EXA_API_KEY`        | Exa key for the Web Search agent            |
+| Variable                       | Purpose                                                                                 |
+| ------------------------------ | --------------------------------------------------------------------------------------- |
+| `GROQ_API_KEY`                 | Groq API key (fallback model provider)                                                  |
+| `OPENROUTER_API_KEY`           | OpenRouter API key (primary model provider)                                             |
+| `EXA_API_KEY`                  | Exa key for the Web Search agent                                                        |
+| `RESEND_API_KEY`               | Resend API key for the Send Email agent                                                 |
+| `RESEND_FROM_DOMAIN`           | Domain for per-user `from` addresses (default `mail.snvshal.in`)                        |
+| `RESEND_FROM_EMAIL`            | Fallback sender address when no user identity is entered                                |
+| `RESEND_REPLY_TO`              | Default reply-to address for sent emails                                                |
+| `NEXT_PUBLIC_DEFAULT_EMAIL_TO` | Default recipient prefilled in the send approval card (default `recipient@example.com`) |
 
 Agents route through [OpenRouter](https://openrouter.ai) by default and automatically fall back to Groq if the primary provider request fails (e.g. auth errors, rate limits, or outages).
+
+For the Send Email agent, verify your sending domain in Resend and set `RESEND_FROM_DOMAIN` (defaults to `mail.snvshal.in`) and optionally `RESEND_REPLY_TO`. Sender name/username/reply-to are confirmed in the chat approval card (prefilled with saved local defaults like `noreply` / no-reply) and saved locally for next time.
 
 ## Adding a Showcase
 

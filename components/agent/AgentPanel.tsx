@@ -33,6 +33,11 @@ export interface AgentPanelProps {
   renderToolCall?: (
     part: UIMessagePart<UIDataTypes, UITools> & { type: "dynamic-tool" },
   ) => ReactNode
+  renderToolCallOverride?: (
+    part: UIMessagePart<UIDataTypes, UITools> & { type: "dynamic-tool" },
+    context: { isResponseActive: boolean; isLastMessage: boolean },
+  ) => ReactNode
+  hideFooterWhileToolOutputPending?: boolean
   getCitationSources?: (message: UIMessage) => CitationSource[]
   renderAssistantFooter?: (message: UIMessage) => ReactNode
   placeholder?: string
@@ -67,6 +72,8 @@ export default function AgentPanel({
   regenerate,
   onNewChat,
   renderToolCall,
+  renderToolCallOverride,
+  hideFooterWhileToolOutputPending = false,
   getCitationSources,
   renderAssistantFooter,
   placeholder = "Ask about the data...",
@@ -117,9 +124,20 @@ export default function AgentPanel({
     isAssistant: boolean,
     isLastText: boolean,
     responseActive: boolean,
+    isLastMessage: boolean,
     sources?: CitationSource[],
   ) {
     if (isDynamicToolUIPart(part)) {
+      const override = renderToolCallOverride
+        ? renderToolCallOverride(part, { isResponseActive: responseActive, isLastMessage })
+        : undefined
+      if (override !== undefined) {
+        return (
+          <div key={i} className="my-2 first:mt-0 last:mb-0">
+            {override}
+          </div>
+        )
+      }
       return (
         <div key={i} className="my-2 first:mt-0 last:mb-0">
           <ToolCallRenderer part={part} isResponseActive={responseActive} />
@@ -252,7 +270,14 @@ export default function AgentPanel({
                           <div className="mb-3 flex justify-end">
                             <div className="bg-muted max-w-[80%] rounded-lg px-4 py-2.5 text-sm leading-relaxed">
                               {msg.parts.map((part, i) =>
-                                renderPart(part, i, false, i === msg.parts.length - 1, false),
+                                renderPart(
+                                  part,
+                                  i,
+                                  false,
+                                  i === msg.parts.length - 1,
+                                  false,
+                                  isLastMsg,
+                                ),
                               )}
                             </div>
                           </div>
@@ -265,6 +290,7 @@ export default function AgentPanel({
                                 true,
                                 i === lastTextIndex,
                                 messageResponseActive,
+                                isLastMsg,
                                 citationSources,
                               ),
                             )}
@@ -276,11 +302,40 @@ export default function AgentPanel({
                             )}
 
                             {(() => {
+                              const isCurrentAssistant = msg.id === lastAssistantMsg?.id
+                              if (isCurrentAssistant && isBusy) return null
+
+                              const lastStepStart = msg.parts.reduce(
+                                (last, p, idx) => (p.type === "step-start" ? idx : last),
+                                -1,
+                              )
+                              const lastStepTools = msg.parts.slice(lastStepStart + 1).filter(
+                                (
+                                  p,
+                                ): p is UIMessagePart<UIDataTypes, UITools> & {
+                                  type: "dynamic-tool"
+                                } => isDynamicToolUIPart(p) && !p.providerExecuted,
+                              )
+                              const isAwaitingUserAction =
+                                isCurrentAssistant &&
+                                !stopRequested &&
+                                lastStepTools.some(
+                                  (p) =>
+                                    p.state === "input-available" || p.state === "input-streaming",
+                                )
+                              const isResumingAfterToolOutput =
+                                isCurrentAssistant &&
+                                !stopRequested &&
+                                hideFooterWhileToolOutputPending &&
+                                lastStepTools.length > 0 &&
+                                lastStepTools.every((p) => p.state === "output-available")
+                              if (isAwaitingUserAction || isResumingAfterToolOutput) return null
+
                               const meta = msg.metadata as
                                 { usage?: TokenUsage; elapsedMs?: number } | undefined
                               const duration = meta?.elapsedMs
                               const usage = meta?.usage
-                              const isLastAssistant = msg.id === lastAssistantMsg?.id && !isBusy
+                              const isLastAssistant = isCurrentAssistant && !isBusy
 
                               if (duration === undefined && !usage && !isLastAssistant) return null
 

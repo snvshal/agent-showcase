@@ -5,6 +5,7 @@ const TOOL_LABELS: Record<string, string> = {
   generate_pdf: "PDF generator",
   search_web: "Web search",
   generate_webpage: "Webpage builder",
+  draft_email: "Email drafter",
 }
 
 export function toolDisplayName(name: string): string {
