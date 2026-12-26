@@ -96,8 +96,8 @@ Copy `.env.example` to `.env.local` and add your API keys:
 
 | Variable                       | Purpose                                                                                 |
 | ------------------------------ | --------------------------------------------------------------------------------------- |
-| `GROQ_API_KEY`                 | Groq API key (fallback model provider)                                                  |
-| `OPENROUTER_API_KEY`           | OpenRouter API key (primary model provider)                                             |
+| `GROQ_API_KEY`                 | Groq API key (primary GPT model; fallback for the code model)                           |
+| `OPENROUTER_API_KEY`           | OpenRouter API key (GPT fallback and primary code model)                                |
 | `EXA_API_KEY`                  | Exa key for the Web Search agent                                                        |
 | `RESEND_API_KEY`               | Resend API key for the Send Email agent                                                 |
 | `SEND_EMAIL_SECRET`            | HMAC secret for send approval tokens (defaults to `RESEND_API_KEY`)                     |
@@ -106,7 +106,7 @@ Copy `.env.example` to `.env.local` and add your API keys:
 | `RESEND_REPLY_TO`              | Default reply-to address for sent emails                                                |
 | `NEXT_PUBLIC_DEFAULT_EMAIL_TO` | Default recipient prefilled in the send approval card (default `recipient@example.com`) |
 
-Agents route through [OpenRouter](https://openrouter.ai) by default and automatically fall back to Groq if the primary provider request fails (e.g. auth errors, rate limits, or outages).
+GPT-backed agents use Groq's `openai/gpt-oss-20b` model by default and automatically fall back to OpenRouter if the request fails. The code agents use OpenRouter's DeepSeek model by default and fall back to Groq's GPT model.
 
 For the Send Email agent, verify your sending domain in Resend and set `RESEND_FROM_DOMAIN` (defaults to `mail.snvshal.in`) and optionally `RESEND_REPLY_TO`. Sender name/username/reply-to are confirmed in the chat approval card (prefilled with saved local defaults like `noreply` / no-reply) and saved locally for next time.
 
