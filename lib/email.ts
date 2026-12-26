@@ -67,6 +67,11 @@ export const sendEmailSchema = z.object({
   sender: senderIdentitySchema.optional(),
 })
 
+export const sendEmailRequestSchema = sendEmailSchema.extend({
+  toolCallId: z.string().min(1),
+  approvalToken: z.string().min(1),
+})
+
 export interface EmailDraft {
   to: string
   subject: string

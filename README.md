@@ -68,6 +68,7 @@ Describe an email and the agent drafts it; a human-in-the-loop approval card app
 - **Delivery**: The approval card's **Send email** action posts to `/api/send-email`, which sends with the official [`resend`](https://resend.com) package using `RESEND_API_KEY`. The server builds `from` as `"<Name>" <username.agent@<RESEND_FROM_DOMAIN>>`; `replyTo` uses the card value, falls back to `RESEND_REPLY_TO`, or can be disabled with the no-reply option
 - **UI**: Two-panel `/send-email` workspace: left shows sent emails (selectable, with Resend ID/details); right is the agent chat. When a draft is ready, chat shows an approval card prefilled with saved sender settings (default `No Reply` / `noreply.agent@mail.snvshal.in`) with Send/Cancel actions
 - **Features**: Streaming responses, visible tool calls, scoped drafting persona that never sends email itself, sender settings saved locally and reused next time
+- **Send authorization**: `/api/agent` issues a short-lived, signed single-use approval token for each `draft_email` tool call, bound to an httpOnly session cookie; `/api/send-email` rejects cross-origin requests, missing/invalid/replayed approvals, and excessive send attempts (in-memory rate limit, 10 per 10 minutes per session). There is no user login in this showcase, so for public deployments put the app behind authentication (e.g. Vercel Deployment Protection) and move the approval/replay store to a shared store if running multiple instances.
 
 ## Tech Stack
 
@@ -99,6 +100,7 @@ Copy `.env.example` to `.env.local` and add your API keys:
 | `OPENROUTER_API_KEY`           | OpenRouter API key (primary model provider)                                             |
 | `EXA_API_KEY`                  | Exa key for the Web Search agent                                                        |
 | `RESEND_API_KEY`               | Resend API key for the Send Email agent                                                 |
+| `SEND_EMAIL_SECRET`            | HMAC secret for send approval tokens (defaults to `RESEND_API_KEY`)                     |
 | `RESEND_FROM_DOMAIN`           | Domain for per-user `from` addresses (default `mail.snvshal.in`)                        |
 | `RESEND_FROM_EMAIL`            | Fallback sender address when no user identity is entered                                |
 | `RESEND_REPLY_TO`              | Default reply-to address for sent emails                                                |

@@ -5,8 +5,9 @@ import {
   generateId,
   toUIMessageStream,
 } from "ai"
-import type { ModelMessage, UIMessage } from "ai"
+import type { ModelMessage, UIMessage, UIMessageChunk } from "ai"
 import { getAgent } from "@/agent"
+import { getOrCreateEmailSession, mintEmailApproval } from "@/lib/email-approval"
 
 const MAX_MESSAGES = 25
 const MAX_HTML_LENGTH = 100_000
@@ -212,6 +213,28 @@ function dropTrailingToolInputDeltas<T extends { type: string; [key: string]: un
   )
 }
 
+function injectEmailApprovalChunks(
+  stream: ReadableStream<UIMessageChunk>,
+  sid: string,
+): ReadableStream<UIMessageChunk> {
+  return stream.pipeThrough(
+    new TransformStream<UIMessageChunk, UIMessageChunk>({
+      transform(chunk, controller) {
+        controller.enqueue(chunk)
+        if (chunk.type === "tool-input-available" && chunk.toolName === "draft_email") {
+          const token = mintEmailApproval(sid, chunk.toolCallId)
+          if (token) {
+            controller.enqueue({
+              type: "data-email-approval",
+              data: { toolCallId: chunk.toolCallId, token },
+            })
+          }
+        }
+      },
+    }),
+  )
+}
+
 export async function POST(request: Request) {
   let body: {
     messages?: unknown
@@ -304,6 +327,8 @@ export async function POST(request: Request) {
     return Response.json({ error: "Message history too large" }, { status: 400 })
   }
 
+  const emailSession = agentKey === "send-email" ? getOrCreateEmailSession(request) : undefined
+
   const startTime = Date.now()
   try {
     const result = agent.stream(modelMessages, {
@@ -311,23 +336,25 @@ export async function POST(request: Request) {
       ...(isEmailToolContinuation ? { toolChoice: "none" as const } : {}),
       ...(continuationSystem ? { system: continuationSystem } : {}),
     })
-    return createUIMessageStreamResponse({
-      stream: toUIMessageStream({
-        stream: dropTrailingToolInputDeltas(result.stream),
-        tools: agent.tools,
-        originalMessages: history,
-        generateMessageId: generateId,
-        onError: () => "The agent could not complete the request.",
-        messageMetadata: ({ part }) => {
-          if (part.type === "finish") {
-            return {
-              usage: part.totalUsage,
-              elapsedMs: Date.now() - startTime,
-            }
+    const uiStream = toUIMessageStream({
+      stream: dropTrailingToolInputDeltas(result.stream),
+      tools: agent.tools,
+      originalMessages: history,
+      generateMessageId: generateId,
+      onError: () => "The agent could not complete the request.",
+      messageMetadata: ({ part }) => {
+        if (part.type === "finish") {
+          return {
+            usage: part.totalUsage,
+            elapsedMs: Date.now() - startTime,
           }
-          return undefined
-        },
-      }),
+        }
+        return undefined
+      },
+    })
+    return createUIMessageStreamResponse({
+      stream: emailSession ? injectEmailApprovalChunks(uiStream, emailSession.sid) : uiStream,
+      ...(emailSession?.cookie ? { headers: { "Set-Cookie": emailSession.cookie } } : {}),
       consumeSseStream: consumeStream,
     })
   } catch {

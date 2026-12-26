@@ -37,7 +37,7 @@ import {
   emailDraftSchema,
   fromAddressFor,
   normalizeEmailNewlines,
-  sendEmailSchema,
+  sendEmailRequestSchema,
   senderIdentitySchema,
   type EmailDraft,
   type SenderIdentity,
@@ -286,6 +286,30 @@ function resolveInitialTo(draftTo: string, defaultEmailTo: string) {
   return trimmed
 }
 
+function approvalTokenFromMessages(
+  messages: ReadonlyArray<UIMessage>,
+  toolCallId: string,
+): string | null {
+  for (const msg of messages) {
+    if (msg.role !== "assistant") continue
+    for (const part of msg.parts) {
+      if (part.type !== "data-email-approval") continue
+      const data = part.data
+      if (
+        data &&
+        typeof data === "object" &&
+        "toolCallId" in data &&
+        data.toolCallId === toolCallId &&
+        "token" in data &&
+        typeof data.token === "string"
+      ) {
+        return data.token
+      }
+    }
+  }
+  return null
+}
+
 /* -------------------------------------------------------------------------- */
 /*  Compact chat pills (matching ReasoningRenderer / ToolCallRenderer)        */
 /* -------------------------------------------------------------------------- */
@@ -414,9 +438,15 @@ type SendApprovalCardProps = {
   status: SendStatus
   defaultSender: SenderSettings
   defaultEmailTo: string
+  approvalToken: string | null
   onDraftChange: (toolCallId: string, draft: EmailDraft) => void
   onCancel: (toolCallId: string) => void
-  onSend: (toolCallId: string, draft: EmailDraft, sender: SenderSettings) => void | Promise<void>
+  onSend: (
+    toolCallId: string,
+    draft: EmailDraft,
+    sender: SenderSettings,
+    approvalToken: string | null,
+  ) => void | Promise<void>
 }
 
 function SendApprovalCard({
@@ -425,6 +455,7 @@ function SendApprovalCard({
   status,
   defaultSender,
   defaultEmailTo,
+  approvalToken,
   onDraftChange,
   onCancel,
   onSend,
@@ -599,7 +630,7 @@ function SendApprovalCard({
             type="button"
             size="sm"
             disabled={isSending}
-            onClick={() => onSend(toolCallId, edited, local)}
+            onClick={() => onSend(toolCallId, edited, local, approvalToken)}
           >
             {isSending ? (
               <Loader2 className="size-3.5 animate-spin" />
@@ -854,7 +885,24 @@ export default function SendEmailPage() {
     setTab("agent")
   }
 
-  async function handleSend(toolCallId: string, draft: EmailDraft, cardSender: SenderSettings) {
+  async function handleSend(
+    toolCallId: string,
+    draft: EmailDraft,
+    cardSender: SenderSettings,
+    approvalToken: string | null,
+  ) {
+    if (!approvalToken) {
+      setSendStatusByToolCall((m) => ({
+        ...m,
+        [toolCallId]: {
+          kind: "error",
+          message:
+            "This draft's approval is missing or expired. Ask the agent to draft a new email.",
+        },
+      }))
+      return
+    }
+
     const identity: SenderIdentity = { name: cardSender.name, username: cardSender.username }
     const parsedSender = senderIdentitySchema.safeParse(identity)
     if (!parsedSender.success) {
@@ -874,9 +922,11 @@ export default function SendEmailPage() {
       body: draft.body,
       replyTo: cardSender.noReply ? "__none__" : draft.replyTo.trim(),
       sender: parsedSender.data,
+      toolCallId,
+      approvalToken,
     }
 
-    const parsed = sendEmailSchema.safeParse(payload)
+    const parsed = sendEmailRequestSchema.safeParse(payload)
     if (!parsed.success) {
       setSendStatusByToolCall((m) => ({
         ...m,
@@ -1168,6 +1218,7 @@ export default function SendEmailPage() {
               status={sendStatusByToolCall[part.toolCallId] ?? { kind: "idle" }}
               defaultSender={sender}
               defaultEmailTo={DEFAULT_EMAIL_TO}
+              approvalToken={approvalTokenFromMessages(chat.messages, part.toolCallId)}
               onDraftChange={handleDraftChange}
               onCancel={handleCancel}
               onSend={handleSend}
