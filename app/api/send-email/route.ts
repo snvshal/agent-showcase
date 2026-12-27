@@ -1,8 +1,15 @@
-import { sendEmailRequestSchema } from "@/lib/email"
+import {
+  EMAIL_AUTH_REQUIRED_MESSAGE,
+  EMAIL_NOT_CONFIGURED_MESSAGE,
+  EMAIL_SIGNING_NOT_CONFIGURED_MESSAGE,
+  sendEmailRequestSchema,
+  usernameFromEmail,
+} from "@/lib/email"
 import {
   checkEmailSendRateLimit,
   commitEmailApproval,
-  getEmailSessionId,
+  getAuthenticatedEmailSession,
+  isEmailSigningConfigured,
   isSameOriginRequest,
   releaseEmailApproval,
   reserveEmailApproval,
@@ -13,10 +20,16 @@ export async function POST(request: Request) {
   if (!isSameOriginRequest(request)) {
     return Response.json({ error: "Cross-origin send requests are not allowed" }, { status: 403 })
   }
+  if (!process.env.RESEND_API_KEY?.trim()) {
+    return Response.json({ error: EMAIL_NOT_CONFIGURED_MESSAGE }, { status: 503 })
+  }
+  if (!isEmailSigningConfigured()) {
+    return Response.json({ error: EMAIL_SIGNING_NOT_CONFIGURED_MESSAGE }, { status: 503 })
+  }
 
-  const sid = getEmailSessionId(request)
-  if (!sid) {
-    return Response.json({ error: "Missing or invalid email session" }, { status: 401 })
+  const session = getAuthenticatedEmailSession(request)
+  if (!session) {
+    return Response.json({ error: EMAIL_AUTH_REQUIRED_MESSAGE }, { status: 401 })
   }
 
   let body: unknown
@@ -34,7 +47,11 @@ export async function POST(request: Request) {
     )
   }
 
-  const approval = reserveEmailApproval(parsed.data.approvalToken, sid, parsed.data.toolCallId)
+  const approval = reserveEmailApproval(
+    parsed.data.approvalToken,
+    session.sid,
+    parsed.data.toolCallId,
+  )
   if (!approval.ok) {
     return Response.json(
       {
@@ -47,13 +64,25 @@ export async function POST(request: Request) {
     )
   }
 
-  if (!checkEmailSendRateLimit(sid)) {
+  if (!checkEmailSendRateLimit(session.sid)) {
     releaseEmailApproval(approval.key)
     return Response.json({ error: "Too many send attempts. Try again later." }, { status: 429 })
   }
 
   try {
-    const result = await sendEmail(parsed.data, { signal: request.signal })
+    // Reply-to and sender username are always derived from the verified session.
+    const result = await sendEmail(
+      {
+        to: parsed.data.to,
+        subject: parsed.data.subject,
+        body: parsed.data.body,
+        sender: { name: parsed.data.sender.name, username: usernameFromEmail(session.email) },
+      },
+      {
+        replyTo: session.email,
+        signal: request.signal,
+      },
+    )
     commitEmailApproval(approval.key)
     return Response.json(result)
   } catch (error) {

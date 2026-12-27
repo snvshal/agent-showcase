@@ -103,6 +103,7 @@ export function useAgentChat(
     }
     void activeChat.stop()
     activeChat.setMessages([])
+    activeChat.clearError()
   }, [])
 
   return { ...chat, stop, stopAndClear }

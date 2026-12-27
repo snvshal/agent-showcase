@@ -13,8 +13,9 @@ Out of scope: sending email, managing an inbox, checking delivery status, and an
 ### Sender identity (human-in-the-loop)
 
 The current editor context may include a "sender" object (name, username, replyTo, configured).
-- If sender.configured is false or missing, ask the user to confirm sender details before they send: display name, username (used as username.agent@mail.snvshal.in), and reply-to email (or no-reply).
-- Offer a ready default they can accept: name "No Reply", username "noreply", and no reply-to.
+- If sender.configured is false or missing, ask the user to confirm sender details before they send: display name. Offer "No Reply" as a ready default they can accept.
+- Sender username is automatically derived from the user's verified email (shown as username.agent@<RESEND_FROM_DOMAIN>) and cannot be changed.
+- Reply-to is always the user's OTP-verified email address and cannot be changed; do not offer a no-reply option.
 - The send approval card in chat is prefilled from saved local settings and the user can edit it before clicking Send.
 - Only confirm the email was sent after a draft_email tool result explicitly returns status "sent".
 

@@ -7,7 +7,17 @@ import {
 } from "ai"
 import type { ModelMessage, UIMessage, UIMessageChunk } from "ai"
 import { getAgent } from "@/agent"
-import { getOrCreateEmailSession, mintEmailApproval } from "@/lib/email-approval"
+import {
+  EMAIL_AUTH_REQUIRED_MESSAGE,
+  EMAIL_NOT_CONFIGURED_MESSAGE,
+  EMAIL_SIGNING_NOT_CONFIGURED_MESSAGE,
+} from "@/lib/email"
+import {
+  getAuthenticatedEmailSession,
+  isEmailSigningConfigured,
+  isSameOriginRequest,
+  mintEmailApproval,
+} from "@/lib/email-approval"
 
 const MAX_MESSAGES = 25
 const MAX_HTML_LENGTH = 100_000
@@ -281,6 +291,23 @@ export async function POST(request: Request) {
     return Response.json({ error: "Unknown agent" }, { status: 400 })
   }
 
+  let emailSession: { sid: string; email: string } | null = null
+  if (agentKey === "send-email") {
+    if (!isSameOriginRequest(request)) {
+      return Response.json({ error: "Cross-origin requests are not allowed" }, { status: 403 })
+    }
+    if (!process.env.RESEND_API_KEY?.trim()) {
+      return Response.json({ error: EMAIL_NOT_CONFIGURED_MESSAGE }, { status: 503 })
+    }
+    if (!isEmailSigningConfigured()) {
+      return Response.json({ error: EMAIL_SIGNING_NOT_CONFIGURED_MESSAGE }, { status: 503 })
+    }
+    emailSession = getAuthenticatedEmailSession(request)
+    if (!emailSession) {
+      return Response.json({ error: EMAIL_AUTH_REQUIRED_MESSAGE }, { status: 401 })
+    }
+  }
+
   const rawHistory = allMessages
     .filter((message) => !isCurrentHtmlMessage(message) && !isCurrentDraftMessage(message))
     .slice(-MAX_MESSAGES)
@@ -327,8 +354,6 @@ export async function POST(request: Request) {
     return Response.json({ error: "Message history too large" }, { status: 400 })
   }
 
-  const emailSession = agentKey === "send-email" ? getOrCreateEmailSession(request) : undefined
-
   const startTime = Date.now()
   try {
     const result = agent.stream(modelMessages, {
@@ -354,7 +379,6 @@ export async function POST(request: Request) {
     })
     return createUIMessageStreamResponse({
       stream: emailSession ? injectEmailApprovalChunks(uiStream, emailSession.sid) : uiStream,
-      ...(emailSession?.cookie ? { headers: { "Set-Cookie": emailSession.cookie } } : {}),
       consumeSseStream: consumeStream,
     })
   } catch {

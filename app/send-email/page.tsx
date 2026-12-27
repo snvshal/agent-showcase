@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type FormEvent,
   type KeyboardEvent,
 } from "react"
 import type { UIMessage } from "ai"
@@ -18,11 +19,13 @@ import {
   Clock,
   Copy,
   Loader2,
+  LogOut,
   Mail,
   MailCheck,
   MailX,
   Send,
   Trash2,
+  X,
   XCircle,
 } from "lucide-react"
 import AgentPanel from "@/components/agent/AgentPanel"
@@ -34,13 +37,15 @@ import { Badge } from "@/components/ui/badge"
 import {
   DEFAULT_FROM_DOMAIN,
   DEFAULT_SENDER_IDENTITY,
+  EMAIL_AUTH_REQUIRED_MESSAGE,
+  EMAIL_NOT_CONFIGURED_MESSAGE,
   emailDraftSchema,
   fromAddressFor,
   normalizeEmailNewlines,
   sendEmailRequestSchema,
-  senderIdentitySchema,
+  senderNameSchema,
+  usernameFromEmail,
   type EmailDraft,
-  type SenderIdentity,
   type SentEmailRecord,
 } from "@/lib/email"
 
@@ -53,25 +58,25 @@ const EXAMPLES = [
 const INPUT_CLASS =
   "border-input placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-ring/50 dark:bg-input/30 w-full min-w-0 rounded-md border bg-transparent px-3 py-2 text-sm transition-colors outline-none focus-visible:ring-3 disabled:cursor-not-allowed disabled:opacity-50"
 
-const SENDER_STORAGE_KEY = "send-email-sender-settings-v2"
-const SENT_STORAGE_KEY = "send-email-sent-records"
+const OTP_INPUT_CLASS =
+  "border-input focus-visible:border-ring focus-visible:ring-ring/50 dark:bg-input/30 h-11 w-full min-w-0 rounded-md border bg-transparent text-center font-mono text-lg transition-colors outline-none focus-visible:ring-3 disabled:cursor-not-allowed disabled:opacity-50"
+
+const LEGACY_SENDER_STORAGE_KEYS = [
+  "send-email-sender-settings-v2",
+  "send-email-sender-settings-v3",
+]
+const LEGACY_SENT_STORAGE_KEY = "send-email-sent-records"
+const SENDER_STORAGE_PREFIX = "send-email-sender-settings-v4:"
+const SENT_STORAGE_PREFIX = "send-email-sent-records-v2:"
 const DEFAULT_EMAIL_TO = process.env.NEXT_PUBLIC_DEFAULT_EMAIL_TO ?? "recipient@example.com"
-const PREVIEW_FROM_DOMAIN =
-  process.env.NEXT_PUBLIC_RESEND_FROM_DOMAIN?.trim() || DEFAULT_FROM_DOMAIN
 
 type SenderSettings = {
   name: string
-  username: string
-  replyTo: string
-  noReply: boolean
   configured: boolean
 }
 
 const DEFAULT_SENDER_SETTINGS: SenderSettings = {
   name: DEFAULT_SENDER_IDENTITY.name,
-  username: DEFAULT_SENDER_IDENTITY.username,
-  replyTo: "",
-  noReply: true,
   configured: false,
 }
 
@@ -80,7 +85,14 @@ type DraftToolOutcome =
   | { kind: "cancelled" }
   | { kind: "superseded" }
 
-function readJson<T>(key: string, fallback: T): T {
+let activeStorageEmail: string | null = null
+
+function scopedStorageKey(prefix: string): string | null {
+  return activeStorageEmail ? `${prefix}${activeStorageEmail}` : null
+}
+
+function readJson<T>(key: string | null, fallback: T): T {
+  if (!key) return fallback
   try {
     const raw = window.localStorage.getItem(key)
     if (!raw) return fallback
@@ -90,9 +102,21 @@ function readJson<T>(key: string, fallback: T): T {
   }
 }
 
-function writeJson(key: string, value: unknown) {
+function writeJson(key: string | null, value: unknown) {
+  if (!key) return
   try {
     window.localStorage.setItem(key, JSON.stringify(value))
+  } catch {
+    // Ignore unavailable local storage.
+  }
+}
+
+function removeLegacyLocalStorage() {
+  try {
+    for (const key of LEGACY_SENDER_STORAGE_KEYS) {
+      window.localStorage.removeItem(key)
+    }
+    window.localStorage.removeItem(LEGACY_SENT_STORAGE_KEY)
   } catch {
     // Ignore unavailable local storage.
   }
@@ -103,15 +127,22 @@ const senderListeners = new Set<() => void>()
 let senderSnapshot: SenderSettings = DEFAULT_SENDER_SETTINGS
 let senderHydrated = false
 
+function defaultSenderName(email: string): string {
+  const local = email.trim().toLowerCase().split("@")[0] ?? ""
+  const clean = local.replace(/[._-]+/g, " ").trim()
+  if (!clean) return DEFAULT_SENDER_IDENTITY.name
+  return clean.charAt(0).toUpperCase() + clean.slice(1)
+}
+
 function normalizeSenderSettings(value: unknown): SenderSettings {
   const v = value && typeof value === "object" ? (value as Partial<SenderSettings>) : {}
   return {
     name: typeof v.name === "string" ? v.name : DEFAULT_SENDER_SETTINGS.name,
-    username: typeof v.username === "string" ? v.username : DEFAULT_SENDER_SETTINGS.username,
-    replyTo: typeof v.replyTo === "string" ? v.replyTo : "",
-    noReply: typeof v.noReply === "boolean" ? v.noReply : true,
     configured: typeof v.configured === "boolean" ? v.configured : false,
   }
+}
+function notifySender() {
+  for (const l of senderListeners) l()
 }
 function getServerSender() {
   return DEFAULT_SENDER_SETTINGS
@@ -119,16 +150,20 @@ function getServerSender() {
 function getClientSender() {
   if (!senderHydrated) {
     senderHydrated = true
-    senderSnapshot = normalizeSenderSettings(readJson(SENDER_STORAGE_KEY, DEFAULT_SENDER_SETTINGS))
+    senderSnapshot = normalizeSenderSettings(
+      readJson(scopedStorageKey(SENDER_STORAGE_PREFIX), DEFAULT_SENDER_SETTINGS),
+    )
   }
   return senderSnapshot
 }
 function subscribeSender(listener: () => void) {
   senderListeners.add(listener)
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== null && event.key !== SENDER_STORAGE_KEY) return
-    senderSnapshot = normalizeSenderSettings(readJson(SENDER_STORAGE_KEY, DEFAULT_SENDER_SETTINGS))
-    for (const n of senderListeners) n()
+    if (event.key !== null && event.key !== scopedStorageKey(SENDER_STORAGE_PREFIX)) return
+    senderSnapshot = normalizeSenderSettings(
+      readJson(scopedStorageKey(SENDER_STORAGE_PREFIX), DEFAULT_SENDER_SETTINGS),
+    )
+    notifySender()
   }
   window.addEventListener("storage", onStorage)
   return () => {
@@ -138,8 +173,8 @@ function subscribeSender(listener: () => void) {
 }
 function storeSender(next: SenderSettings) {
   senderSnapshot = next
-  writeJson(SENDER_STORAGE_KEY, next)
-  for (const l of senderListeners) l()
+  writeJson(scopedStorageKey(SENDER_STORAGE_PREFIX), next)
+  notifySender()
 }
 
 /* sent emails store */
@@ -163,22 +198,25 @@ function normalizeSentRecords(value: unknown): SentEmailRecord[] {
   })
 }
 const EMPTY_SENT: SentEmailRecord[] = []
+function notifySent() {
+  for (const l of sentListeners) l()
+}
 function getServerSent() {
   return EMPTY_SENT
 }
 function getClientSent() {
   if (!sentHydrated) {
     sentHydrated = true
-    sentSnapshot = normalizeSentRecords(readJson(SENT_STORAGE_KEY, []))
+    sentSnapshot = normalizeSentRecords(readJson(scopedStorageKey(SENT_STORAGE_PREFIX), []))
   }
   return sentSnapshot
 }
 function subscribeSent(listener: () => void) {
   sentListeners.add(listener)
   const onStorage = (event: StorageEvent) => {
-    if (event.key !== null && event.key !== SENT_STORAGE_KEY) return
-    sentSnapshot = normalizeSentRecords(readJson(SENT_STORAGE_KEY, []))
-    for (const n of sentListeners) n()
+    if (event.key !== null && event.key !== scopedStorageKey(SENT_STORAGE_PREFIX)) return
+    sentSnapshot = normalizeSentRecords(readJson(scopedStorageKey(SENT_STORAGE_PREFIX), []))
+    notifySent()
   }
   window.addEventListener("storage", onStorage)
   return () => {
@@ -188,8 +226,19 @@ function subscribeSent(listener: () => void) {
 }
 function storeSent(next: SentEmailRecord[]) {
   sentSnapshot = next
-  writeJson(SENT_STORAGE_KEY, next)
-  for (const l of sentListeners) l()
+  writeJson(scopedStorageKey(SENT_STORAGE_PREFIX), next)
+  notifySent()
+}
+
+function activateLocalStorageForEmail(email: string | null) {
+  activeStorageEmail = email?.trim().toLowerCase() || null
+  removeLegacyLocalStorage()
+  senderHydrated = false
+  sentHydrated = false
+  getClientSender()
+  getClientSent()
+  notifySender()
+  notifySent()
 }
 
 type SendStatus = { kind: "idle" } | { kind: "sending" } | { kind: "error"; message: string }
@@ -239,7 +288,6 @@ function emailDraftFromPart(part: { input?: unknown }): EmailDraft | null {
     to: parsedInput.data.to,
     subject: parsedInput.data.subject,
     body: normalizeEmailNewlines(parsedInput.data.body),
-    replyTo: parsedInput.data.replyTo ?? "",
   }
 }
 
@@ -438,6 +486,8 @@ type SendApprovalCardProps = {
   status: SendStatus
   defaultSender: SenderSettings
   defaultEmailTo: string
+  fromDomain: string
+  verifiedEmail: string
   approvalToken: string | null
   onDraftChange: (toolCallId: string, draft: EmailDraft) => void
   onCancel: (toolCallId: string) => void
@@ -455,19 +505,17 @@ function SendApprovalCard({
   status,
   defaultSender,
   defaultEmailTo,
+  fromDomain,
+  verifiedEmail,
   approvalToken,
   onDraftChange,
   onCancel,
   onSend,
 }: SendApprovalCardProps) {
-  const [local, setLocal] = useState<SenderSettings>(() => ({
-    ...defaultSender,
-    noReply: draft.replyTo ? false : defaultSender.noReply,
-  }))
+  const [local, setLocal] = useState<SenderSettings>(() => ({ ...defaultSender }))
   const [edited, setEdited] = useState<EmailDraft>(() => ({
     ...draft,
     to: resolveInitialTo(draft.to, defaultEmailTo),
-    replyTo: draft.replyTo || defaultSender.replyTo,
   }))
   const localRef = useRef(local)
   useEffect(() => {
@@ -476,11 +524,7 @@ function SendApprovalCard({
 
   const isSending = status.kind === "sending"
 
-  const identity = { name: local.name, username: local.username }
-  const parsedIdentity = senderIdentitySchema.safeParse(identity)
-  const previewFrom = parsedIdentity.success
-    ? fromAddressFor(parsedIdentity.data, PREVIEW_FROM_DOMAIN)
-    : `"${DEFAULT_SENDER_IDENTITY.name}" <${DEFAULT_SENDER_IDENTITY.username}.agent@${PREVIEW_FROM_DOMAIN}>`
+  const senderUsername = usernameFromEmail(verifiedEmail)
 
   function updateLocal(patch: Partial<SenderSettings>) {
     setLocal((s) => {
@@ -502,19 +546,11 @@ function SendApprovalCard({
 
   return (
     <div className="border-border bg-background overflow-hidden rounded-lg border shadow-sm">
-      <div className="border-border/60 bg-muted/30 flex items-center justify-between gap-2 border-b px-3 py-2">
-        <div className="flex shrink-0 items-center gap-2">
-          <Clock className="size-3.5 text-amber-500" />
-          <p className="text-xs font-medium">Waiting for your action</p>
-          <span className="rounded-md border border-amber-500/20 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
-            Review
-          </span>
-        </div>
-        <span
-          className="text-muted-foreground min-w-0 truncate font-mono text-[11px]"
-          title={previewFrom}
-        >
-          {previewFrom}
+      <div className="border-border/60 bg-muted/30 flex items-center gap-2 border-b px-3 py-2">
+        <Clock className="size-3.5 text-amber-500" />
+        <p className="text-xs font-medium">Waiting for your action</p>
+        <span className="rounded-md border border-amber-500/20 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
+          Review
         </span>
       </div>
 
@@ -533,21 +569,6 @@ function SendApprovalCard({
               />
             </label>
             <label className="grid gap-1">
-              <span className="text-muted-foreground text-[11px] font-medium">Username</span>
-              <input
-                value={local.username}
-                onChange={(e) => updateLocal({ username: e.target.value })}
-                onBlur={() => persistLocal()}
-                placeholder="noreply"
-                className={INPUT_CLASS}
-                autoComplete="off"
-                spellCheck={false}
-              />
-            </label>
-          </div>
-
-          <div className="grid gap-2 sm:grid-cols-2">
-            <label className="grid gap-1">
               <span className="text-muted-foreground text-[11px] font-medium">To</span>
               <input
                 type="email"
@@ -559,40 +580,15 @@ function SendApprovalCard({
                 autoComplete="off"
               />
             </label>
-            <label className="grid gap-1">
-              <span className="text-muted-foreground text-[11px] font-medium">Reply-to</span>
-              <input
-                type="email"
-                inputMode="email"
-                value={local.noReply ? "" : edited.replyTo}
-                disabled={local.noReply}
-                onChange={(e) => {
-                  const value = e.target.value
-                  updateEdited({ replyTo: value })
-                  updateLocal({ replyTo: value })
-                }}
-                onBlur={() => persistLocal()}
-                placeholder={local.noReply ? "No reply (disabled)" : "you@your-domain.com"}
-                className={INPUT_CLASS}
-                autoComplete="off"
-              />
-            </label>
           </div>
 
-          <label className="flex w-fit cursor-pointer items-center gap-2 text-xs">
-            <input
-              type="checkbox"
-              checked={local.noReply}
-              onChange={(e) => {
-                const next = { ...local, noReply: e.target.checked }
-                localRef.current = next
-                setLocal(next)
-                storeSender(next)
-              }}
-              className="accent-foreground focus-visible:ring-ring/50 size-3.5 rounded-sm outline-none focus-visible:ring-3 disabled:cursor-not-allowed"
-            />
-            <span className="text-muted-foreground">No reply-to</span>
-          </label>
+          <p className="text-muted-foreground text-[11px] leading-relaxed">
+            From{" "}
+            <span className="font-mono">
+              {senderUsername}.agent@{fromDomain}
+            </span>
+            {" · "}replies go to <span className="font-mono">{verifiedEmail}</span>
+          </p>
 
           <label className="grid gap-1">
             <span className="text-muted-foreground text-[11px] font-medium">Subject</span>
@@ -799,15 +795,288 @@ function SentEmailReader({
 }
 
 /* -------------------------------------------------------------------------- */
+/*  Email OTP sign-in                                                         */
+/* -------------------------------------------------------------------------- */
+
+function OtpCodeInput({
+  code,
+  disabled,
+  onChange,
+}: {
+  code: string
+  disabled: boolean
+  onChange: (value: string) => void
+}) {
+  const inputRefs = useRef<Array<HTMLInputElement | null>>([])
+  const digits = Array.from({ length: 6 }, (_, index) => code[index] ?? "")
+
+  function focusIndex(index: number) {
+    inputRefs.current[Math.min(Math.max(index, 0), 5)]?.focus()
+  }
+
+  function applyDigits(text: string, index: number) {
+    const cleaned = text.replace(/\D/g, "").slice(0, 6)
+    if (!cleaned) return
+    if (cleaned.length === 6) {
+      onChange(cleaned)
+      focusIndex(5)
+      return
+    }
+    const start = Math.min(index, code.length)
+    const next = (code.slice(0, start) + cleaned + code.slice(start + cleaned.length)).slice(0, 6)
+    onChange(next)
+    focusIndex(start + cleaned.length)
+  }
+
+  function handleChange(index: number, value: string, inputType?: string) {
+    const cleaned = value.replace(/\D/g, "")
+    if (!cleaned) {
+      if (value.length > 0 && (!inputType || !inputType.startsWith("delete"))) {
+        return
+      }
+      if (code.length > index) {
+        onChange(code.slice(0, index) + code.slice(index + 1))
+      }
+      return
+    }
+    if (cleaned.length > 1) {
+      const currentDigit = code[index] ?? ""
+      if (
+        cleaned.length === 2 &&
+        currentDigit.length === 1 &&
+        (cleaned[0] === currentDigit || cleaned[1] === currentDigit)
+      ) {
+        const typed = cleaned[0] === currentDigit ? cleaned[1] : cleaned[0]
+        onChange(code.slice(0, index) + typed + code.slice(index + 1))
+        if (index < 5) focusIndex(index + 1)
+        return
+      }
+      applyDigits(cleaned, index)
+      return
+    }
+    const isAppend = index >= code.length
+    const next = isAppend
+      ? (code + cleaned).slice(0, 6)
+      : code.slice(0, index) + cleaned + code.slice(index + 1)
+    onChange(next)
+    focusIndex(isAppend ? next.length : index + 1)
+  }
+
+  function handleKeyDown(index: number, event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === "Backspace") {
+      event.preventDefault()
+      if (code.length > index) {
+        onChange(code.slice(0, index) + code.slice(index + 1))
+        if (index > 0) focusIndex(index - 1)
+      } else if (code.length > 0) {
+        const nextLength = code.length - 1
+        onChange(code.slice(0, nextLength))
+        focusIndex(nextLength)
+      }
+      return
+    }
+    if (event.key === "ArrowLeft" && index > 0) {
+      event.preventDefault()
+      focusIndex(index - 1)
+    } else if (event.key === "ArrowRight" && index < 5) {
+      event.preventDefault()
+      focusIndex(index + 1)
+    }
+  }
+
+  return (
+    <div
+      role="group"
+      aria-labelledby="send-email-otp-code-label"
+      className="grid grid-cols-6 gap-2"
+    >
+      {digits.map((digit, index) => (
+        <input
+          key={index}
+          ref={(node) => {
+            inputRefs.current[index] = node
+          }}
+          id={index === 0 ? "send-email-otp-code" : undefined}
+          type="text"
+          inputMode="numeric"
+          pattern="[0-9]*"
+          autoComplete={index === 0 ? "one-time-code" : "off"}
+          aria-label={`Verification code digit ${index + 1} of 6`}
+          value={digit}
+          disabled={disabled}
+          onChange={(event) => {
+            const nativeEvent = event.nativeEvent as InputEvent | undefined
+            handleChange(index, event.target.value, nativeEvent?.inputType)
+          }}
+          onKeyDown={(event) => handleKeyDown(index, event)}
+          onPaste={(event) => {
+            event.preventDefault()
+            applyDigits(event.clipboardData.getData("text"), index)
+          }}
+          onFocus={(event) => event.currentTarget.select()}
+          className={OTP_INPUT_CLASS}
+        />
+      ))}
+    </div>
+  )
+}
+
+function EmailAuthGate({
+  step,
+  configured,
+  email,
+  code,
+  error,
+  submitting,
+  cooldownSeconds,
+  onEmailChange,
+  onCodeChange,
+  onRequestCode,
+  onResend,
+  onVerifyCode,
+  onStartOver,
+}: {
+  step: "email" | "code"
+  configured: boolean
+  email: string
+  code: string
+  error: string | null
+  submitting: boolean
+  cooldownSeconds: number
+  onEmailChange: (value: string) => void
+  onCodeChange: (value: string) => void
+  onRequestCode: (event: FormEvent<HTMLFormElement>) => void
+  onResend: () => void
+  onVerifyCode: (event: FormEvent<HTMLFormElement>) => void
+  onStartOver: () => void
+}) {
+  return (
+    <div className="flex min-h-0 flex-1 items-center justify-center p-4">
+      <div className="border-border bg-background w-full max-w-sm rounded-lg border p-6 shadow-sm">
+        <div className="mb-4 flex size-10 items-center justify-center rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400">
+          <Mail className="size-5" />
+        </div>
+        <h1 className="text-foreground text-lg font-semibold">
+          {step === "email" ? "Verify your email" : "Enter your code"}
+        </h1>
+        <p className="text-muted-foreground mt-1.5 text-sm leading-relaxed">
+          {!configured
+            ? EMAIL_NOT_CONFIGURED_MESSAGE
+            : step === "email"
+              ? "Enter your email address and we'll send you a one-time verification code. Your email will be used as the reply-to address for emails you send."
+              : `We sent a 6-digit code to ${email}. It expires in 5 minutes.`}
+        </p>
+
+        {configured && step === "email" && (
+          <form onSubmit={onRequestCode} className="mt-5 space-y-3">
+            <div>
+              <label
+                htmlFor="send-email-otp-email"
+                className="text-foreground mb-1.5 block text-xs font-medium"
+              >
+                Email address
+              </label>
+              <input
+                id="send-email-otp-email"
+                type="email"
+                inputMode="email"
+                autoComplete="email"
+                value={email}
+                onChange={(event) => onEmailChange(event.target.value)}
+                placeholder="you@example.com"
+                disabled={submitting}
+                className={INPUT_CLASS}
+              />
+            </div>
+            {error && (
+              <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                {error}
+              </p>
+            )}
+            <Button type="submit" disabled={submitting || !email.trim()} className="w-full">
+              {submitting ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Mail className="size-4" />
+              )}
+              {submitting ? "Sending code..." : "Send verification code"}
+            </Button>
+          </form>
+        )}
+
+        {configured && step === "code" && (
+          <form onSubmit={onVerifyCode} className="mt-5 space-y-3">
+            <div>
+              <label
+                id="send-email-otp-code-label"
+                htmlFor="send-email-otp-code"
+                className="text-foreground mb-1.5 block text-xs font-medium"
+              >
+                Verification code
+              </label>
+              <OtpCodeInput code={code} disabled={submitting} onChange={onCodeChange} />
+            </div>
+            {error && (
+              <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+                {error}
+              </p>
+            )}
+            <Button type="submit" disabled={submitting || code.length !== 6} className="w-full">
+              {submitting ? (
+                <Loader2 className="size-4 animate-spin" />
+              ) : (
+                <Check className="size-4" />
+              )}
+              {submitting ? "Verifying..." : "Verify & continue"}
+            </Button>
+            <div className="flex items-center justify-between gap-2 pt-1 text-xs">
+              <button
+                type="button"
+                onClick={onStartOver}
+                className="text-muted-foreground hover:text-foreground cursor-pointer underline-offset-2 hover:underline"
+              >
+                Use a different email
+              </button>
+              <button
+                type="button"
+                disabled={submitting || cooldownSeconds > 0}
+                onClick={onResend}
+                className="text-foreground cursor-pointer underline-offset-2 hover:underline disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {cooldownSeconds > 0 ? `Resend in ${cooldownSeconds}s` : "Resend code"}
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  )
+}
+
+/* -------------------------------------------------------------------------- */
 /*  Page                                                                      */
 /* -------------------------------------------------------------------------- */
 
 export default function SendEmailPage() {
+  const [authState, setAuthState] = useState<"loading" | "locked" | "unlocked">("loading")
+  const [authConfigured, setAuthConfigured] = useState(true)
+  const [authStep, setAuthStep] = useState<"email" | "code">("email")
+  const [authEmail, setAuthEmail] = useState("")
+  const [verifiedEmail, setVerifiedEmail] = useState("")
+  const [authCode, setAuthCode] = useState("")
+  const [authError, setAuthError] = useState<string | null>(null)
+  const [authSubmitting, setAuthSubmitting] = useState(false)
+  const [cooldownUntil, setCooldownUntil] = useState(0)
+  const [now, setNow] = useState(() => Date.now())
+  const [fromDomain, setFromDomain] = useState(DEFAULT_FROM_DOMAIN)
+  const cooldownSeconds =
+    cooldownUntil <= 0 ? 0 : Math.max(0, Math.ceil((cooldownUntil - now) / 1000))
   const [tab, setTab] = useState<"sent" | "agent">("agent")
   const [selectedSentId, setSelectedSentId] = useState<string | null>(null)
   const [showCompactDetail, setShowCompactDetail] = useState(false)
   const [confirmClearSent, setConfirmClearSent] = useState(false)
   const [sendStatusByToolCall, setSendStatusByToolCall] = useState<Record<string, SendStatus>>({})
+  const [switchSendNotice, setSwitchSendNotice] = useState(false)
   const sender = useSyncExternalStore(subscribeSender, getClientSender, getServerSender)
   const sentEmails = useSyncExternalStore(subscribeSent, getClientSent, getServerSent)
 
@@ -815,34 +1084,294 @@ export default function SendEmailPage() {
   const messagesRef = useRef<UIMessage[]>([])
   const editedDraftsRef = useRef<Record<string, EmailDraft>>({})
   const chatEpochRef = useRef(0)
+  const sessionMutationRef = useRef(0)
+  const syncedSessionEmailRef = useRef<string | null | undefined>(undefined)
+  const verifiedEmailRef = useRef("")
 
   useEffect(() => {
     senderRef.current = sender
   }, [sender])
 
+  useEffect(() => {
+    verifiedEmailRef.current = verifiedEmail
+  }, [verifiedEmail])
+
+  useEffect(() => {
+    if (cooldownUntil <= 0) return
+    const timer = window.setInterval(() => {
+      const current = Date.now()
+      setNow(current)
+      if (current >= cooldownUntil) setCooldownUntil(0)
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [cooldownUntil])
+
   const getCurrentDraft = useCallback(() => {
     const s = senderRef.current
-    const parsed = senderIdentitySchema.safeParse({ name: s.name, username: s.username })
+    const parsedName = senderNameSchema.safeParse({ name: s.name })
     const latest = latestDraftToolCall(messagesRef.current)
     const activeDraft = latest ? (editedDraftsRef.current[latest.toolCallId] ?? latest.draft) : null
+    const username = usernameFromEmail(verifiedEmail)
     return JSON.stringify({
       ...(activeDraft ? { draft: activeDraft } : {}),
       sender: {
         name: s.name,
-        username: s.username,
-        replyTo: s.noReply ? "(no reply)" : s.replyTo || "(default)",
+        username,
+        replyTo: verifiedEmail || "(verified on sign-in)",
         configured: s.configured,
-        ...(parsed.success
-          ? { fromPreview: fromAddressFor(parsed.data, PREVIEW_FROM_DOMAIN) }
+        ...(parsedName.success
+          ? { fromPreview: fromAddressFor({ name: parsedName.data.name, username }, fromDomain) }
           : {}),
       },
     })
-  }, [])
+  }, [fromDomain, verifiedEmail])
 
   const chat = useAgentChat("send-email", undefined, getCurrentDraft)
   useEffect(() => {
     messagesRef.current = chat.messages
   }, [chat.messages])
+  const chatSyncRef = useRef({ stopAndClear: chat.stopAndClear, clearError: chat.clearError })
+  const chatErrorRef = useRef(chat.error)
+  useEffect(() => {
+    chatSyncRef.current = { stopAndClear: chat.stopAndClear, clearError: chat.clearError }
+  }, [chat.stopAndClear, chat.clearError])
+  useEffect(() => {
+    chatErrorRef.current = chat.error
+  }, [chat.error])
+  const chatAuthExpired = chat.error?.message.includes(EMAIL_AUTH_REQUIRED_MESSAGE) ?? false
+  const effectiveAuthState = chatAuthExpired ? "locked" : authState
+
+  useEffect(() => {
+    let active = true
+    let inFlight = false
+
+    async function syncSession() {
+      if (inFlight) return
+      if (document.visibilityState === "hidden") return
+      const mutation = sessionMutationRef.current
+      inFlight = true
+      try {
+        const response = await fetch("/api/email-session", { cache: "no-store" })
+        if (!response.ok) {
+          if (
+            active &&
+            mutation === sessionMutationRef.current &&
+            syncedSessionEmailRef.current == null
+          ) {
+            setAuthState("locked")
+          }
+          return
+        }
+        const data = (await response.json()) as {
+          configured?: boolean
+          authenticated?: boolean
+          email?: string | null
+          fromDomain?: unknown
+        }
+        if (!active || mutation !== sessionMutationRef.current) return
+        setAuthConfigured(data.configured !== false)
+        if (typeof data.fromDomain === "string" && data.fromDomain.trim()) {
+          setFromDomain(data.fromDomain.trim().toLowerCase())
+        }
+        const nextEmail =
+          data.authenticated && typeof data.email === "string" && data.email.trim()
+            ? data.email.trim().toLowerCase()
+            : null
+        if (nextEmail !== syncedSessionEmailRef.current) {
+          const hadSession = syncedSessionEmailRef.current != null
+          const previousEmail = verifiedEmailRef.current
+          syncedSessionEmailRef.current = nextEmail
+          chatEpochRef.current += 1
+          if (hadSession || (previousEmail && previousEmail !== nextEmail)) {
+            chatSyncRef.current.stopAndClear()
+            chatSyncRef.current.clearError()
+            setSendStatusByToolCall({})
+            editedDraftsRef.current = {}
+            messagesRef.current = []
+            setSelectedSentId(null)
+            setShowCompactDetail(false)
+            setConfirmClearSent(false)
+          }
+          if (nextEmail) {
+            activateLocalStorageForEmail(nextEmail)
+            verifiedEmailRef.current = nextEmail
+            setVerifiedEmail(nextEmail)
+            if (!getClientSender().configured) {
+              storeSender({ name: defaultSenderName(nextEmail), configured: true })
+            }
+            setAuthState("unlocked")
+            setCooldownUntil(0)
+          } else {
+            activateLocalStorageForEmail(null)
+            verifiedEmailRef.current = ""
+            setVerifiedEmail("")
+            setAuthState("locked")
+            setCooldownUntil(0)
+          }
+          setAuthStep("email")
+          setAuthCode("")
+          setAuthError(null)
+          setSwitchSendNotice(false)
+        } else if (
+          nextEmail &&
+          chatErrorRef.current?.message.includes(EMAIL_AUTH_REQUIRED_MESSAGE)
+        ) {
+          chatSyncRef.current.clearError()
+        }
+      } catch {
+        if (
+          active &&
+          mutation === sessionMutationRef.current &&
+          syncedSessionEmailRef.current == null
+        ) {
+          setAuthState("locked")
+        }
+      } finally {
+        inFlight = false
+      }
+    }
+
+    void syncSession()
+    const onVisible = () => {
+      if (document.visibilityState === "visible") void syncSession()
+    }
+    const timer = window.setInterval(() => void syncSession(), 5000)
+    window.addEventListener("focus", onVisible)
+    document.addEventListener("visibilitychange", onVisible)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+      window.removeEventListener("focus", onVisible)
+      document.removeEventListener("visibilitychange", onVisible)
+    }
+  }, [])
+
+  async function requestOtp(emailValue: string) {
+    setAuthSubmitting(true)
+    setAuthError(null)
+    try {
+      const response = await fetch("/api/email-otp/request", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: emailValue }),
+      })
+      const data = (await response.json().catch(() => ({}))) as {
+        error?: unknown
+        cooldownSeconds?: number
+      }
+      if (!response.ok) {
+        throw new Error(
+          typeof data.error === "string" ? data.error : "Could not send the verification code.",
+        )
+      }
+      setAuthStep("code")
+      setAuthCode("")
+      const current = Date.now()
+      setNow(current)
+      setCooldownUntil(current + (data.cooldownSeconds ?? 60) * 1000)
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Could not send the verification code.")
+    } finally {
+      setAuthSubmitting(false)
+    }
+  }
+
+  function handleRequestCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    void requestOtp(authEmail.trim())
+  }
+
+  async function handleVerifyCode(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    setAuthSubmitting(true)
+    setAuthError(null)
+    try {
+      const response = await fetch("/api/email-otp/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: authEmail.trim(), code: authCode }),
+      })
+      const data = (await response.json().catch(() => ({}))) as {
+        email?: unknown
+        error?: unknown
+      }
+      if (!response.ok) {
+        throw new Error(typeof data.error === "string" ? data.error : "Could not verify the code.")
+      }
+      const nextEmail =
+        typeof data.email === "string" && data.email.trim()
+          ? data.email.trim().toLowerCase()
+          : authEmail.trim().toLowerCase()
+      const previousEmail = verifiedEmailRef.current
+      sessionMutationRef.current += 1
+      syncedSessionEmailRef.current = nextEmail
+      chatEpochRef.current += 1
+      if (previousEmail && previousEmail !== nextEmail) {
+        chat.stopAndClear()
+        setSendStatusByToolCall({})
+        editedDraftsRef.current = {}
+        messagesRef.current = []
+        setSelectedSentId(null)
+        setShowCompactDetail(false)
+        setConfirmClearSent(false)
+        setSwitchSendNotice(false)
+      }
+      activateLocalStorageForEmail(nextEmail)
+      verifiedEmailRef.current = nextEmail
+      setVerifiedEmail(nextEmail)
+      setAuthState("unlocked")
+      setAuthStep("email")
+      setAuthCode("")
+      setAuthError(null)
+      setCooldownUntil(0)
+      if (!getClientSender().configured) {
+        storeSender({ name: defaultSenderName(nextEmail), configured: true })
+      }
+      setTab("agent")
+      chat.clearError()
+    } catch (error) {
+      setAuthError(error instanceof Error ? error.message : "Could not verify the code.")
+    } finally {
+      setAuthSubmitting(false)
+    }
+  }
+
+  function handleStartOver() {
+    setAuthStep("email")
+    setAuthCode("")
+    setAuthError(null)
+    setCooldownUntil(0)
+    chat.clearError()
+  }
+
+  async function handleSignOut() {
+    sessionMutationRef.current += 1
+    try {
+      const response = await fetch("/api/email-session", { method: "DELETE" })
+      if (!response.ok) return
+    } catch {
+      return
+    }
+    sessionMutationRef.current += 1
+    chatEpochRef.current += 1
+    chat.stopAndClear()
+    setSendStatusByToolCall({})
+    editedDraftsRef.current = {}
+    messagesRef.current = []
+    setSelectedSentId(null)
+    setShowCompactDetail(false)
+    setConfirmClearSent(false)
+    activateLocalStorageForEmail(null)
+    syncedSessionEmailRef.current = null
+    verifiedEmailRef.current = ""
+    setSwitchSendNotice(false)
+    setVerifiedEmail("")
+    setAuthStep("email")
+    setAuthCode("")
+    setAuthError(null)
+    setCooldownUntil(0)
+    setAuthState("locked")
+  }
 
   const activeSent = sentEmails.find((e) => e.id === selectedSentId) ?? sentEmails[0] ?? null
 
@@ -878,6 +1407,7 @@ export default function SendEmailPage() {
 
   function handleNewChat() {
     chatEpochRef.current += 1
+    setSwitchSendNotice(false)
     chat.stopAndClear()
     setSendStatusByToolCall({})
     editedDraftsRef.current = {}
@@ -903,14 +1433,13 @@ export default function SendEmailPage() {
       return
     }
 
-    const identity: SenderIdentity = { name: cardSender.name, username: cardSender.username }
-    const parsedSender = senderIdentitySchema.safeParse(identity)
-    if (!parsedSender.success) {
+    const parsedName = senderNameSchema.safeParse({ name: cardSender.name })
+    if (!parsedName.success) {
       setSendStatusByToolCall((m) => ({
         ...m,
         [toolCallId]: {
           kind: "error",
-          message: parsedSender.error.issues.map((i) => i.message).join("; "),
+          message: parsedName.error.issues.map((i) => i.message).join("; "),
         },
       }))
       return
@@ -920,8 +1449,7 @@ export default function SendEmailPage() {
       to: draft.to,
       subject: draft.subject,
       body: draft.body,
-      replyTo: cardSender.noReply ? "__none__" : draft.replyTo.trim(),
-      sender: parsedSender.data,
+      sender: parsedName.data,
       toolCallId,
       approvalToken,
     }
@@ -939,6 +1467,7 @@ export default function SendEmailPage() {
     }
 
     const epoch = chatEpochRef.current
+    const sendStorageEmail = activeStorageEmail
     setSendStatusByToolCall((m) => ({ ...m, [toolCallId]: { kind: "sending" } }))
     try {
       const response = await fetch("/api/send-email", {
@@ -958,13 +1487,21 @@ export default function SendEmailPage() {
         )
       }
 
+      if (activeStorageEmail !== sendStorageEmail) {
+        setSwitchSendNotice(true)
+        return
+      }
+
       storeSender({ ...cardSender, configured: true })
 
       const id = typeof data.id === "string" ? data.id : "unknown"
       const from =
         typeof data.from === "string"
           ? data.from
-          : fromAddressFor(parsedSender.data, PREVIEW_FROM_DOMAIN)
+          : fromAddressFor(
+              { name: parsedName.data.name, username: usernameFromEmail(verifiedEmail) },
+              fromDomain,
+            )
       const replyTo = typeof data.replyTo === "string" ? data.replyTo : undefined
       const record: SentEmailRecord = {
         id,
@@ -979,7 +1516,7 @@ export default function SendEmailPage() {
       setSelectedSentId(id)
       setShowCompactDetail(true)
 
-      if (chatEpochRef.current !== epoch) return
+      if (chatEpochRef.current !== epoch || activeStorageEmail !== sendStorageEmail) return
 
       setSendStatusByToolCall((m) => {
         const next = { ...m }
@@ -1002,14 +1539,21 @@ export default function SendEmailPage() {
         // Ignore if chat state changed after the email was already sent.
       }
     } catch (error) {
-      if (chatEpochRef.current !== epoch) return
+      if (chatEpochRef.current !== epoch || activeStorageEmail !== sendStorageEmail) return
+      const message =
+        error instanceof Error ? error.message : "Failed to send email. Please try again."
+      if (message === EMAIL_AUTH_REQUIRED_MESSAGE) {
+        sessionMutationRef.current += 1
+        syncedSessionEmailRef.current = null
+        setAuthStep("email")
+        setAuthCode("")
+        setAuthError(null)
+        setCooldownUntil(0)
+        setAuthState("locked")
+      }
       setSendStatusByToolCall((m) => ({
         ...m,
-        [toolCallId]: {
-          kind: "error",
-          message:
-            error instanceof Error ? error.message : "Failed to send email. Please try again.",
-        },
+        [toolCallId]: { kind: "error", message },
       }))
     }
   }
@@ -1218,6 +1762,8 @@ export default function SendEmailPage() {
               status={sendStatusByToolCall[part.toolCallId] ?? { kind: "idle" }}
               defaultSender={sender}
               defaultEmailTo={DEFAULT_EMAIL_TO}
+              fromDomain={fromDomain}
+              verifiedEmail={verifiedEmail}
               approvalToken={approvalTokenFromMessages(chat.messages, part.toolCallId)}
               onDraftChange={handleDraftChange}
               onCancel={handleCancel}
@@ -1242,77 +1788,155 @@ export default function SendEmailPage() {
           <BackLink />
           <Mail className="size-4 shrink-0 lg:size-5" />
           <span>Send Email</span>
-          <div className="ml-auto lg:hidden">
+          <div className="ml-auto flex items-center gap-1 lg:hidden">
+            {effectiveAuthState === "unlocked" && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                onClick={() => void handleSignOut()}
+                aria-label="Sign out of Send Email"
+                title="Sign out"
+              >
+                <LogOut className="size-4" />
+              </Button>
+            )}
             <ThemeToggle />
           </div>
         </div>
         <div className="flex items-center gap-3 lg:flex-1">
-          <div className="hidden lg:ml-auto lg:block">
+          <div className="hidden lg:ml-auto lg:flex lg:items-center lg:gap-2">
+            {effectiveAuthState === "unlocked" && (
+              <>
+                <span
+                  className="text-muted-foreground max-w-[240px] truncate text-xs"
+                  title={`Reply-to: ${verifiedEmail}`}
+                >
+                  {verifiedEmail}
+                </span>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={() => void handleSignOut()}
+                  aria-label="Sign out of Send Email"
+                  title="Sign out"
+                >
+                  <LogOut className="size-4" />
+                </Button>
+              </>
+            )}
             <ThemeToggle />
           </div>
         </div>
       </header>
 
-      <div className="flex min-h-0 flex-1 flex-col lg:hidden">
-        <div role="tablist" aria-label="Send email panels" className="flex shrink-0 border-b">
-          {(
-            [
-              ["sent", "Sent", Mail],
-              ["agent", "Agent", Bot],
-            ] as const
-          ).map(([id, label, Icon]) => (
-            <button
-              key={id}
-              type="button"
-              role="tab"
-              id={`send-email-tab-${id}`}
-              aria-selected={tab === id}
-              aria-controls={`send-email-panel-${id}`}
-              tabIndex={tab === id ? 0 : -1}
-              onClick={() => setTab(id)}
-              onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
-                if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
-                event.preventDefault()
-                setTab(id === "sent" ? "agent" : "sent")
-              }}
-              className={`focus-visible:ring-ring flex flex-1 cursor-pointer items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors focus-visible:z-10 focus-visible:ring-2 focus-visible:outline-none ${
-                tab === id
-                  ? "bg-muted text-foreground"
-                  : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
-              }`}
-            >
-              <Icon className="size-4" />
-              {label}
-              {id === "sent" && sentEmails.length > 0 && (
-                <Badge variant="secondary" className="px-1.5 py-0 text-[10px] tabular-nums">
-                  {sentEmails.length}
-                </Badge>
-              )}
-            </button>
-          ))}
-        </div>
+      {switchSendNotice && (
         <div
-          role="tabpanel"
-          id={`send-email-panel-${tab}`}
-          aria-labelledby={`send-email-tab-${tab}`}
-          className={
-            tab === "sent"
-              ? "flex min-h-0 flex-1 flex-col overflow-hidden"
-              : "min-h-0 flex-1 overflow-hidden p-3 sm:p-4"
-          }
+          role="status"
+          className="flex shrink-0 items-start gap-2 border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-xs"
         >
-          {tab === "sent" ? sentPanel : agentPanel}
+          <MailCheck className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <p className="flex-1 leading-relaxed text-amber-900 dark:text-amber-100">
+            The email finished sending right as the account changed. It was sent, but its record
+            wasn&apos;t saved here — check the previous account&apos;s Sent history and avoid
+            sending it again.
+          </p>
+          <button
+            type="button"
+            onClick={() => setSwitchSendNotice(false)}
+            aria-label="Dismiss notice"
+            className="focus-visible:ring-ring rounded-sm p-0.5 text-amber-700 hover:text-amber-900 focus-visible:ring-2 focus-visible:outline-none dark:text-amber-300 dark:hover:text-amber-100"
+          >
+            <X className="size-4" />
+          </button>
         </div>
-      </div>
+      )}
 
-      <main className="hidden min-h-0 flex-1 gap-0 overflow-hidden lg:flex">
-        <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-r">
-          {sentPanel}
+      {effectiveAuthState === "loading" ? (
+        <div className="flex min-h-0 flex-1 items-center justify-center">
+          <Loader2 className="text-muted-foreground size-5 animate-spin" />
         </div>
-        <section className="flex min-h-0 w-[460px] shrink-0 flex-col overflow-hidden p-4 xl:w-[500px]">
-          {agentPanel}
-        </section>
-      </main>
+      ) : effectiveAuthState === "locked" ? (
+        <EmailAuthGate
+          step={authStep}
+          configured={authConfigured}
+          email={authEmail}
+          code={authCode}
+          error={authError}
+          submitting={authSubmitting}
+          cooldownSeconds={cooldownSeconds}
+          onEmailChange={setAuthEmail}
+          onCodeChange={setAuthCode}
+          onRequestCode={handleRequestCode}
+          onResend={() => void requestOtp(authEmail.trim())}
+          onVerifyCode={handleVerifyCode}
+          onStartOver={handleStartOver}
+        />
+      ) : (
+        <>
+          <div className="flex min-h-0 flex-1 flex-col lg:hidden">
+            <div role="tablist" aria-label="Send email panels" className="flex shrink-0 border-b">
+              {(
+                [
+                  ["sent", "Sent", Mail],
+                  ["agent", "Agent", Bot],
+                ] as const
+              ).map(([id, label, Icon]) => (
+                <button
+                  key={id}
+                  type="button"
+                  role="tab"
+                  id={`send-email-tab-${id}`}
+                  aria-selected={tab === id}
+                  aria-controls={`send-email-panel-${id}`}
+                  tabIndex={tab === id ? 0 : -1}
+                  onClick={() => setTab(id)}
+                  onKeyDown={(event: KeyboardEvent<HTMLButtonElement>) => {
+                    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return
+                    event.preventDefault()
+                    setTab(id === "sent" ? "agent" : "sent")
+                  }}
+                  className={`focus-visible:ring-ring flex flex-1 cursor-pointer items-center justify-center gap-2 px-4 py-2.5 text-sm font-medium transition-colors focus-visible:z-10 focus-visible:ring-2 focus-visible:outline-none ${
+                    tab === id
+                      ? "bg-muted text-foreground"
+                      : "text-muted-foreground hover:bg-muted/50 hover:text-foreground"
+                  }`}
+                >
+                  <Icon className="size-4" />
+                  {label}
+                  {id === "sent" && sentEmails.length > 0 && (
+                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px] tabular-nums">
+                      {sentEmails.length}
+                    </Badge>
+                  )}
+                </button>
+              ))}
+            </div>
+            <div
+              role="tabpanel"
+              id={`send-email-panel-${tab}`}
+              aria-labelledby={`send-email-tab-${tab}`}
+              className={
+                tab === "sent"
+                  ? "flex min-h-0 flex-1 flex-col overflow-hidden"
+                  : "min-h-0 flex-1 overflow-hidden p-3 sm:p-4"
+              }
+            >
+              {tab === "sent" ? sentPanel : agentPanel}
+            </div>
+          </div>
+
+          <main className="hidden min-h-0 flex-1 gap-0 overflow-hidden lg:flex">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden border-r">
+              {sentPanel}
+            </div>
+            <section className="flex min-h-0 w-[460px] shrink-0 flex-col overflow-hidden p-4 xl:w-[500px]">
+              {agentPanel}
+            </section>
+          </main>
+        </>
+      )}
     </div>
   )
 }

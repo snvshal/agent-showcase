@@ -64,11 +64,11 @@ Create and revise single-file web pages from a prompt. The current editor source
 
 Describe an email and the agent drafts it; a human-in-the-loop approval card appears in chat before anything is sent.
 
-- **Tool**: Single `draft_email` tool taking `to`, `subject`, `body` (plain text), and an optional `replyTo`
-- **Delivery**: The approval card's **Send email** action posts to `/api/send-email`, which sends with the official [`resend`](https://resend.com) package using `RESEND_API_KEY`. The server builds `from` as `"<Name>" <username.agent@<RESEND_FROM_DOMAIN>>`; `replyTo` uses the card value, falls back to `RESEND_REPLY_TO`, or can be disabled with the no-reply option
-- **UI**: Two-panel `/send-email` workspace: left shows sent emails (selectable, with Resend ID/details); right is the agent chat. When a draft is ready, chat shows an approval card prefilled with saved sender settings (default `No Reply` / `noreply.agent@mail.snvshal.in`) with Send/Cancel actions
-- **Features**: Streaming responses, visible tool calls, scoped drafting persona that never sends email itself, sender settings saved locally and reused next time
-- **Send authorization**: `/api/agent` issues a short-lived, signed single-use approval token for each `draft_email` tool call, bound to an httpOnly session cookie; `/api/send-email` rejects cross-origin requests, missing/invalid/replayed approvals, and excessive send attempts (in-memory rate limit, 10 per 10 minutes per session). There is no user login in this showcase, so for public deployments put the app behind authentication (e.g. Vercel Deployment Protection) and move the approval/replay store to a shared store if running multiple instances.
+- **Tool**: Single `draft_email` tool taking `to`, `subject`, and `body` (plain text)
+- **Delivery**: The approval card's **Send email** action posts to `/api/send-email`, which sends with the official [`resend`](https://resend.com) package using `RESEND_API_KEY`. The server builds `from` as `"<Name>" <username.agent@<RESEND_FROM_DOMAIN>>` and always sets `replyTo` to the OTP-verified email address (no no-reply option)
+- **UI**: Two-panel `/send-email` workspace: left shows sent emails (selectable, with Resend ID/details); right is the agent chat. When a draft is ready, chat shows an approval card with an editable display name and Send/Cancel actions
+- **Features**: Streaming responses, visible tool calls, scoped drafting persona that never sends email itself, display name and sent history saved locally per verified account
+- **Email OTP sign-in**: `/send-email` asks for your email and a 6-digit one-time code sent from `agents@<RESEND_FROM_DOMAIN>` (default `agents@mail.snvshal.in`, expires in 5 minutes). Verifying sets a signed 7-day httpOnly session cookie; both `/api/agent` (send-email) and `/api/send-email` fail closed without it. `/api/agent` then issues a short-lived, signed single-use approval token for each `draft_email` tool call bound to that session, and `/api/send-email` rejects cross-origin requests, missing/invalid/replayed approvals, and excessive send attempts (in-memory rate limits: 5 code requests per email and 10 sends per 10 minutes, 60s resend cooldown, 5 wrong-code attempts). Set `SEND_EMAIL_ALLOWED_USERS` to restrict sign-in to specific emails. OTP/approval/rate-limit state is in-memory per process, so move it to a shared store if running multiple instances.
 
 ## Tech Stack
 
@@ -94,21 +94,20 @@ Open [http://localhost:3000](http://localhost:3000).
 
 Copy `.env.example` to `.env.local` and add your API keys:
 
-| Variable                       | Purpose                                                                                 |
-| ------------------------------ | --------------------------------------------------------------------------------------- |
-| `GROQ_API_KEY`                 | Groq API key (primary GPT model; fallback for the code model)                           |
-| `OPENROUTER_API_KEY`           | OpenRouter API key (GPT fallback and primary code model)                                |
-| `EXA_API_KEY`                  | Exa key for the Web Search agent                                                        |
-| `RESEND_API_KEY`               | Resend API key for the Send Email agent                                                 |
-| `SEND_EMAIL_SECRET`            | HMAC secret for send approval tokens (defaults to `RESEND_API_KEY`)                     |
-| `RESEND_FROM_DOMAIN`           | Domain for per-user `from` addresses (default `mail.snvshal.in`)                        |
-| `RESEND_FROM_EMAIL`            | Fallback sender address when no user identity is entered                                |
-| `RESEND_REPLY_TO`              | Default reply-to address for sent emails                                                |
-| `NEXT_PUBLIC_DEFAULT_EMAIL_TO` | Default recipient prefilled in the send approval card (default `recipient@example.com`) |
+| Variable                       | Purpose                                                                                    |
+| ------------------------------ | ------------------------------------------------------------------------------------------ |
+| `GROQ_API_KEY`                 | Groq API key (primary GPT model; fallback for the code model)                              |
+| `OPENROUTER_API_KEY`           | OpenRouter API key (GPT fallback and primary code model)                                   |
+| `EXA_API_KEY`                  | Exa key for the Web Search agent                                                           |
+| `RESEND_API_KEY`               | Resend API key for the Send Email agent (also sends OTP codes)                             |
+| `SEND_EMAIL_SECRET`            | HMAC secret for session/approval tokens (defaults to `RESEND_API_KEY`)                     |
+| `SEND_EMAIL_ALLOWED_USERS`     | Optional comma-separated allowlist of emails that can sign in (blank = any email with OTP) |
+| `RESEND_FROM_DOMAIN`           | Domain for per-user `from` addresses and `agents@` OTP sender (default `mail.snvshal.in`)  |
+| `NEXT_PUBLIC_DEFAULT_EMAIL_TO` | Default recipient prefilled in the send approval card (default `recipient@example.com`)    |
 
 GPT-backed agents use Groq's `openai/gpt-oss-20b` model by default and automatically fall back to OpenRouter if the request fails. The code agents use OpenRouter's DeepSeek model by default and fall back to Groq's GPT model.
 
-For the Send Email agent, verify your sending domain in Resend and set `RESEND_FROM_DOMAIN` (defaults to `mail.snvshal.in`) and optionally `RESEND_REPLY_TO`. Sender name/username/reply-to are confirmed in the chat approval card (prefilled with saved local defaults like `noreply` / no-reply) and saved locally for next time.
+For the Send Email agent, verify your sending domain in Resend and set `RESEND_FROM_DOMAIN` (defaults to `mail.snvshal.in`); OTP codes are sent from `agents@<RESEND_FROM_DOMAIN>`. Optionally set `SEND_EMAIL_ALLOWED_USERS` to restrict who can sign in. After email verification, the display name is editable (auto-filled from the email username on first sign-in) and the sender username is derived from that verified email as `<username>.agent@<RESEND_FROM_DOMAIN>`; reply-to is always the verified email, and a small attribution footer is appended server-side. Display name and sent history are stored locally per verified account and cleared from view on sign-out.
 
 ## Adding a Showcase
 

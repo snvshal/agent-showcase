@@ -1,15 +1,17 @@
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto"
 
 const COOKIE_NAME = "send_email_session"
-const SESSION_TTL_MS = 24 * 60 * 60 * 1000
+const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000
 const APPROVAL_TTL_MS = 10 * 60 * 1000
 const MAX_CONSUMED_TOKENS = 2000
-const MAX_RATE_LIMIT_SESSIONS = 2000
+const MAX_RATE_LIMIT_KEYS = 2000
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000
 const RATE_LIMIT_MAX_REQUESTS = 10
 
 interface SessionPayload {
   sid: string
+  email: string
+  auth: true
   exp: number
 }
 
@@ -22,13 +24,17 @@ interface ApprovalPayload {
 type VerifyResult<T> = { ok: true; value: T } | { ok: false }
 
 // In-memory state is per process. For multi-instance deployments, move this
-// (and the rate limit) to a shared store such as Redis or KV.
+// (and the rate limits) to a shared store such as Redis or KV.
 const consumedApprovals = new Map<string, number>()
 const inFlightApprovals = new Set<string>()
 const rateLimitHits = new Map<string, number[]>()
 
-function signingSecret(): string | null {
+export function signingSecret(): string | null {
   return process.env.SEND_EMAIL_SECRET?.trim() || process.env.RESEND_API_KEY?.trim() || null
+}
+
+export function isEmailSigningConfigured(): boolean {
+  return signingSecret() !== null
 }
 
 function signPayload(payload: object, secret: string): string {
@@ -91,14 +97,20 @@ function readSessionCookie(request: Request): string | null {
   return null
 }
 
-function serializeSessionCookie(token: string): string {
+function cookieSuffix(maxAgeSeconds: number): string {
   const secure = process.env.NODE_ENV === "production" ? "; Secure" : ""
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${Math.floor(
-    SESSION_TTL_MS / 1000,
-  )}${secure}`
+  return `; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSeconds}${secure}`
 }
 
-function firstHeaderValue(request: Request, name: string): string | null {
+function serializeSessionCookie(token: string, ttlMs: number): string {
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}${cookieSuffix(Math.floor(ttlMs / 1000))}`
+}
+
+export function clearEmailSessionCookie(): string {
+  return `${COOKIE_NAME}=${cookieSuffix(0)}`
+}
+
+export function firstHeaderValue(request: Request, name: string): string | null {
   const value = request.headers.get(name)
   if (!value) return null
   const first = value.split(",")[0]?.trim()
@@ -129,36 +141,51 @@ export function isSameOriginRequest(request: Request): boolean {
   const fetchSite = request.headers.get("sec-fetch-site")
   if (fetchSite) return fetchSite === "same-origin" || fetchSite === "none"
   // Non-browser clients have no Origin/Sec-Fetch-Site; they must still present
-  // a valid session cookie and approval token.
+  // an authenticated session cookie and approval token.
   return true
 }
 
-export function getOrCreateEmailSession(request: Request): {
+/** Issues a fresh authenticated session (rotating the sid avoids session fixation). */
+export function createAuthenticatedEmailSession(email: string): {
   sid: string
-  cookie?: string
+  email: string
+  cookie: string
 } {
   const secret = signingSecret()
-  const existing = readSessionCookie(request)
-  if (secret && existing) {
-    const verified = verifyPayload<SessionPayload>(existing, secret)
-    if (verified.ok && typeof verified.value.sid === "string") {
-      return { sid: verified.value.sid }
-    }
-  }
-
+  if (!secret) throw new Error("Email signing secret is not configured")
   const sid = randomUUID()
-  if (!secret) return { sid }
-  const token = signPayload({ sid, exp: Date.now() + SESSION_TTL_MS }, secret)
-  return { sid, cookie: serializeSessionCookie(token) }
+  const token = signPayload(
+    { sid, email: email.toLowerCase(), auth: true as const, exp: Date.now() + SESSION_TTL_MS },
+    secret,
+  )
+  return { sid, email: email.toLowerCase(), cookie: serializeSessionCookie(token, SESSION_TTL_MS) }
 }
 
-export function getEmailSessionId(request: Request): string | null {
+export function getAuthenticatedEmailSession(
+  request: Request,
+): { sid: string; email: string } | null {
   const secret = signingSecret()
   const token = readSessionCookie(request)
   if (!secret || !token) return null
   const verified = verifyPayload<SessionPayload>(token, secret)
-  if (!verified.ok || typeof verified.value.sid !== "string") return null
-  return verified.value.sid
+  if (
+    !verified.ok ||
+    verified.value.auth !== true ||
+    typeof verified.value.sid !== "string" ||
+    typeof verified.value.email !== "string"
+  ) {
+    return null
+  }
+  const email = verified.value.email.toLowerCase()
+  const allowlist = process.env.SEND_EMAIL_ALLOWED_USERS?.trim()
+  if (allowlist) {
+    const allowed = allowlist
+      .split(",")
+      .map((value) => value.trim().toLowerCase())
+      .filter(Boolean)
+    if (allowed.length > 0 && !allowed.includes(email)) return null
+  }
+  return { sid: verified.value.sid, email }
 }
 
 export function mintEmailApproval(sid: string, toolCallId: string): string | null {
@@ -199,31 +226,35 @@ export function releaseEmailApproval(key: string) {
   inFlightApprovals.delete(key)
 }
 
-function pruneRateLimits(now: number) {
-  for (const [sid, hits] of rateLimitHits) {
+function pruneHits(map: Map<string, number[]>, now: number) {
+  for (const [key, hits] of map) {
     const active = hits.filter((t) => now - t < RATE_LIMIT_WINDOW_MS)
     if (active.length === 0) {
-      rateLimitHits.delete(sid)
+      map.delete(key)
     } else if (active.length !== hits.length) {
-      rateLimitHits.set(sid, active)
+      map.set(key, active)
     }
   }
-  while (rateLimitHits.size > MAX_RATE_LIMIT_SESSIONS) {
-    const oldest = rateLimitHits.keys().next().value
+  while (map.size > MAX_RATE_LIMIT_KEYS) {
+    const oldest = map.keys().next().value
     if (oldest === undefined) break
-    rateLimitHits.delete(oldest)
+    map.delete(oldest)
   }
 }
 
-export function checkEmailSendRateLimit(sid: string): boolean {
+export function checkEmailRateLimit(key: string, maxRequests: number): boolean {
   const now = Date.now()
-  pruneRateLimits(now)
-  const hits = (rateLimitHits.get(sid) ?? []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS)
-  if (hits.length >= RATE_LIMIT_MAX_REQUESTS) {
-    rateLimitHits.set(sid, hits)
+  pruneHits(rateLimitHits, now)
+  const hits = (rateLimitHits.get(key) ?? []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS)
+  if (hits.length >= maxRequests) {
+    rateLimitHits.set(key, hits)
     return false
   }
   hits.push(now)
-  rateLimitHits.set(sid, hits)
+  rateLimitHits.set(key, hits)
   return true
+}
+
+export function checkEmailSendRateLimit(sid: string): boolean {
+  return checkEmailRateLimit(`send:${sid}`, RATE_LIMIT_MAX_REQUESTS)
 }
