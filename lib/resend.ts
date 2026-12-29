@@ -4,6 +4,7 @@ import {
   effectiveFromDomain,
   fromAddressFor,
   normalizeEmailNewlines,
+  sendEmailAppUrl,
   type SenderIdentity,
 } from "@/lib/email"
 
@@ -35,6 +36,10 @@ function escapeHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;")
 }
 
+function escapeHtmlAttribute(value: string): string {
+  return escapeHtml(value).replaceAll('"', "&quot;").replaceAll("'", "&#39;")
+}
+
 export function htmlFromPlainText(text: string): string {
   return text
     .replace(/\r\n?/g, "\n")
@@ -43,9 +48,14 @@ export function htmlFromPlainText(text: string): string {
     .join("\n")
 }
 
-function automatedFooter(replyTo: string): { text: string; html: string } {
-  const text = `\n\n---\nThis email was drafted with the Send Email agent and sent by ${replyTo}. Reply to this message to reach the sender.`
-  const html = `<hr style="border:0;border-top:1px solid #e5e7eb;margin:24px 0 12px" /><p style="margin:0;font-size:12px;line-height:1.5;color:#9ca3af">This email was drafted with the Send Email agent and sent by ${escapeHtml(replyTo)}. Reply to this message to reach the sender.</p>`
+function automatedFooter(replyTo: string, appUrl: string | null): { text: string; html: string } {
+  const label = "Send Email agent"
+  const labelText = appUrl ? `${label} (${appUrl})` : label
+  const labelHtml = appUrl
+    ? `<a href="${escapeHtmlAttribute(appUrl)}" style="color:#9ca3af;text-decoration:underline">${label}</a>`
+    : label
+  const text = `\n\n---\nThis email was drafted with the ${labelText} and sent by ${replyTo}. Reply to this message to reach the sender.`
+  const html = `<hr style="border:0;border-top:1px solid #e5e7eb;margin:24px 0 12px" /><p style="margin:0;font-size:12px;line-height:1.5;color:#9ca3af">This email was drafted with the ${labelHtml} and sent by ${escapeHtml(replyTo)}. Reply to this message to reach the sender.</p>`
   return { text, html }
 }
 
@@ -63,7 +73,7 @@ export async function sendEmail(
   const from = fromAddressFor(input.sender, effectiveFromDomain())
 
   const body = normalizeEmailNewlines(input.body)
-  const footer = automatedFooter(replyTo)
+  const footer = automatedFooter(replyTo, sendEmailAppUrl())
   const resend = new Resend(apiKey)
   const { data, error } = await resend.emails.send(
     {

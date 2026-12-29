@@ -49,6 +49,28 @@ export function effectiveFromDomain(): string {
   )
 }
 
+/** Public link to /send-email for the sent-email attribution footer, or null when unset/invalid. */
+export function sendEmailAppUrl(): string | null {
+  const raw = process.env.APP_URL?.trim()
+  if (!raw) return null
+  try {
+    const url = new URL(raw)
+    if (
+      (url.protocol !== "http:" && url.protocol !== "https:") ||
+      url.username ||
+      url.password ||
+      url.search ||
+      url.hash
+    ) {
+      return null
+    }
+    const base = url.href.endsWith("/") ? url.href : `${url.href}/`
+    return new URL("send-email", base).toString()
+  } catch {
+    return null
+  }
+}
+
 export function fromAddressFor(
   identity: SenderIdentity,
   domain: string = DEFAULT_FROM_DOMAIN,

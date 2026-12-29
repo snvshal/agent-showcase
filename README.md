@@ -104,10 +104,11 @@ Copy `.env.example` to `.env.local` and add your API keys:
 | `SEND_EMAIL_ALLOWED_USERS`     | Optional comma-separated allowlist of emails that can sign in (blank = any email with OTP) |
 | `RESEND_FROM_DOMAIN`           | Domain for per-user `from` addresses and `agents@` OTP sender (default `mail.snvshal.in`)  |
 | `NEXT_PUBLIC_DEFAULT_EMAIL_TO` | Default recipient prefilled in the send approval card (default `recipient@example.com`)    |
+| `APP_URL`                      | Public app origin for the `/send-email` attribution link in sent emails (optional)         |
 
 GPT-backed agents use Groq's `openai/gpt-oss-20b` model by default and automatically fall back to OpenRouter if the request fails. The code agents use OpenRouter's DeepSeek model by default and fall back to Groq's GPT model.
 
-For the Send Email agent, verify your sending domain in Resend and set `RESEND_FROM_DOMAIN` (defaults to `mail.snvshal.in`); OTP codes are sent from `agents@<RESEND_FROM_DOMAIN>`. Optionally set `SEND_EMAIL_ALLOWED_USERS` to restrict who can sign in. After email verification, the display name is editable (auto-filled from the email username on first sign-in) and the sender username is derived from that verified email as `<username>.agent@<RESEND_FROM_DOMAIN>`; reply-to is always the verified email, and a small attribution footer is appended server-side. Display name and sent history are stored locally per verified account and cleared from view on sign-out.
+For the Send Email agent, verify your sending domain in Resend and set `RESEND_FROM_DOMAIN` (defaults to `mail.snvshal.in`); OTP codes are sent from `agents@<RESEND_FROM_DOMAIN>`. Optionally set `SEND_EMAIL_ALLOWED_USERS` to restrict who can sign in. After email verification, the display name is editable (auto-filled from the email username on first sign-in) and the sender username is derived from that verified email as `<username>.agent@<RESEND_FROM_DOMAIN>`; reply-to is always the verified email, and a small attribution footer is appended server-side. When `APP_URL` is set to the public app origin, the footer links the "Send Email agent" text to `/send-email` (and includes the bare URL in the plain-text part); otherwise the footer has no link. Display name and sent history are stored locally per verified account and cleared from view on sign-out.
 
 ## Adding a Showcase
 
